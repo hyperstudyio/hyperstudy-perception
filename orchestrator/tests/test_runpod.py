@@ -38,7 +38,7 @@ cd "$FAKE_HOST/home" && HOME="$FAKE_HOST/home" exec /bin/sh -c "$*"
 
 
 class FakeRunPod:
-    """RunPod's REST API as the driver uses it. `flags`: no-capacity (create answers 400 for every GPU), no-answer (create makes the
+    """RunPod's REST API as the driver uses it. `flags`: no-capacity (create answers 400 for every GPU, in RunPod's words; with bad-request, a 400 that is not about capacity), no-answer (create makes the
     pod but drops the connection), made-then-502 (create makes the pod, then a gateway's 502), slow-create (the pod is
     made 2 s after the create arrives, and only then answered), delete-fails (500 to every DELETE), truncated-once (the
     first DELETE's answer is cut short, and does nothing), truncated-500-once (the same for an error answer), redirect (GET /pods sends the caller to /elsewhere), pricey
@@ -75,7 +75,8 @@ class FakeRunPod:
                     body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                     rp.bodies.append(body)
                     if "no-capacity" in rp.flags:
-                        return self.answer(400, {"title": "Bad Request", "status": 400, "detail": "no capacity for this GPU in these data centers"})
+                        return self.answer(400, {"title": "Bad Request", "status": 400, "detail": "This request's fields disagree." if "bad-request" in rp.flags else
+                                                 "There are no longer any instances available with the requested specifications. Please refresh and try again."})
                     if "slow-create" in rp.flags:
                         time.sleep(2)
                     rp.seq += 1
@@ -257,6 +258,17 @@ def test_no_capacity_is_retried_and_nothing_is_deleted_or_charged(tmp_path, pod)
     assert f"RunPod has none of the {len(RunPodBackend.gpus)} GPUs free" in log_of(coord, run_id)
 
 
+def test_a_request_refused_for_every_gpu_and_never_for_want_of_one_is_not_retried(tmp_path, pod):
+    pod.flags |= {"no-capacity", "bad-request"}
+    coord = coordinator(tmp_path)
+    doc = graph(tmp_path, rec(tmp_path), place="runpod:cuda")
+    doc["policy"]["retries"] = 1
+    run_id, status = run(coord, doc)
+    t, _ = task(coord, run_id)
+    assert status == "failed" and t["error_code"] == "internal" and "fields disagree" in t["error"]
+    assert len(pod.bodies) == len(RunPodBackend.gpus)   # each GPU once: no other attempt
+
+
 def test_a_gpu_runpod_has_none_of_is_passed_over_for_the_next(tmp_path, pod):
     pod.flags.add("no-capacity")
     coord = coordinator(tmp_path)
@@ -353,7 +365,7 @@ def test_the_cli_turns_runpod_on_after_checking_the_key(tmp_path, pod, monkeypat
     assert cli.main(["cloud", "on", "runpod"]) == 0
     assert cli.main(["--json", "cloud", "status"]) == 0
     status = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
-    assert status["runpod"]["enabled"] is True and status["enabled"] is False and status["runpod"]["hourly_usd"] == 1.19
+    assert status["runpod"]["enabled"] is True and status["enabled"] is False and status["runpod"]["hourly_usd"] == 1.39
     assert [b.kind for b in cli.backends()][-1] == "runpod"
     assert cli.main(["cloud", "off", "runpod"]) == 0 and "runpod" not in [b.kind for b in cli.backends()]
 

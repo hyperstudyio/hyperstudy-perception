@@ -149,19 +149,19 @@ class RunPodBackend(CloudBackend):
     # under the repository's owner, where .github/workflows/runpod-image.yml pushes it (a test checks)
     image = f"ghcr.io/hyperstudyio/perception-runpod:{image_tag}@{image_digest}"
     start = "/perception-start.sh"   # its own start (host keys, PUBLIC_KEY, sshd), run after the pod's removal is set
-    # Secure Cloud prices on 2026-10-24 (RunPod's gpuTypes securePrice), the order they are asked for in: the cheap ones
-    # first, the dearer ones when none of those is free (capacity for any one type comes and goes). Ampere, Ada and
-    # Blackwell (the nodes' torch is built for CUDA 13, which has Blackwell's kernels); not MIG slices of one.
+    # Secure Cloud prices on 2026-12-29 (RunPod's catalog: GET /v2/catalog/gpus, price.secure), the order they are asked
+    # for in: the cheap ones first, the dearer ones when none of those is free (capacity for any one type comes and
+    # goes). Ampere, Ada and Blackwell (the nodes' torch is built for CUDA 13, which has Blackwell's kernels); not MIG
+    # slices of one. (The RTX PRO 6000 Blackwell Max-Q left Secure Cloud; the L4, A6000, 6000 Ada and 5090 cost more.)
     gpus = {"NVIDIA RTX A4500": 0.25, "NVIDIA RTX A5000": 0.27, "NVIDIA RTX 4000 Ada Generation": 0.28,
-            "NVIDIA GeForce RTX 3090": 0.50, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition": 0.50,
-            "NVIDIA RTX PRO 4000 Blackwell": 0.57, "NVIDIA A40": 0.59, "NVIDIA L4": 0.59, "NVIDIA RTX A6000": 0.59,
-            "NVIDIA RTX PRO 4500 Blackwell": 0.72, "NVIDIA L40": 0.82,
-            "NVIDIA GeForce RTX 4090": 0.89, "NVIDIA RTX PRO 5000 Blackwell": 0.96, "NVIDIA RTX 6000 Ada Generation": 0.99,
-            "NVIDIA L40S": 1.09, "NVIDIA GeForce RTX 5090": 1.19}
+            "NVIDIA GeForce RTX 3090": 0.50, "NVIDIA RTX PRO 4000 Blackwell": 0.57, "NVIDIA A40": 0.59,
+            "NVIDIA L4": 0.69, "NVIDIA RTX A6000": 0.69, "NVIDIA RTX PRO 4500 Blackwell": 0.72, "NVIDIA L40": 0.82,
+            "NVIDIA GeForce RTX 4090": 0.89, "NVIDIA RTX PRO 5000 Blackwell": 0.96, "NVIDIA RTX 6000 Ada Generation": 1.09,
+            "NVIDIA L40S": 1.09, "NVIDIA GeForce RTX 5090": 1.39}
     # each one's memory as nvidia-smi reports it (GB; the probe's memory_gb), against the steps' minimum_vram_gb: a "24 GB"
     # card reports 24 or 23.99, an L4 22.5, a "48 GB" A40, L40 or L40S 45
     gpu_vram_gb = {"NVIDIA RTX A4500": 20, "NVIDIA RTX A5000": 24, "NVIDIA RTX 4000 Ada Generation": 20,
-                   "NVIDIA GeForce RTX 3090": 24, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition": 95.6,
+                   "NVIDIA GeForce RTX 3090": 24,
                    "NVIDIA RTX PRO 4000 Blackwell": 24, "NVIDIA A40": 45, "NVIDIA L4": 22.5, "NVIDIA RTX A6000": 48,
                    "NVIDIA RTX PRO 4500 Blackwell": 32, "NVIDIA L40": 45, "NVIDIA GeForce RTX 4090": 24,
                    "NVIDIA RTX PRO 5000 Blackwell": 48, "NVIDIA RTX 6000 Ada Generation": 48, "NVIDIA L40S": 45,

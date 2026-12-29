@@ -111,7 +111,7 @@ class PodSession:
                 # later one (13.2, driver 595; checked 2026-10-25). guard.sh checks the driver instead
                 "cmd": ["bash", "-c", removal_at_boot(self.deadline_at - 60, c["start"])]}
         # a pod is one GPU type's: each is asked for in turn (the cheapest first) until RunPod has one free
-        pod, none_free = None, ""
+        pod, none_free, capacity = None, "", False
         for gpu in c["gpus"]:
             self.unknown = True   # until RunPod answers, a pod may exist that only its name can find
             try:
@@ -122,15 +122,20 @@ class PodSession:
                 # come after it was made (a gateway's 502): teardown looks for it by its name, and no other is asked for
                 if e.nothing_done:
                     self.unknown = False
-                # RunPod could not place this GPU in these datacenters (400), or the account may not have it (403):
+                # RunPod has none of this GPU free in these datacenters (400, "There are no longer any instances
+                # available with the requested specifications"; seen 2026-12-29), or the account may not have it (403):
                 # the next may do. A 400 is also RunPod's answer to a request whose fields disagree, which every GPU
-                # gets alike: said with RunPod's own words once none is left
+                # gets alike
                 if e.status in (400, 403):
                     none_free = f"{gpu}: {e}"
+                    capacity = capacity or e.status == 403 or "instances available" in str(e)
+                    say(f"no {gpu.removeprefix('NVIDIA ')} ({e})", self.log)
                     continue
                 if e.nothing_done and e.sent:   # RunPod refused it: the same would happen again
                     raise Refused("internal", f"RunPod refused to create the pod: {e}")
                 raise LaunchFailed(f"RunPod did not start a pod: {e}")
+        if pod is None and not capacity:   # refused for every GPU, and never for want of one: the same would happen again
+            raise Refused("internal", f"RunPod refused to create the pod ({none_free})")
         if pod is None:
             raise LaunchFailed(f"RunPod has none of the {len(c['gpus'])} GPUs free (the last, {none_free})")
         self.pod, self.unknown = pod["id"], False
