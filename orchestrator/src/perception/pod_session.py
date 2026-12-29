@@ -128,18 +128,21 @@ class PodSession:
                 # gets alike
                 if e.status in (400, 403):
                     none_free = f"{gpu}: {e}"
-                    capacity = capacity or e.status == 403 or "instances available" in str(e)
+                    capacity = capacity or "instances available" in str(e)
                     say(f"no {gpu.removeprefix('NVIDIA ')} ({e})", self.log)
                     continue
                 if e.nothing_done and e.sent:   # RunPod refused it: the same would happen again
                     raise Refused("internal", f"RunPod refused to create the pod: {e}")
                 raise LaunchFailed(f"RunPod did not start a pod: {e}")
-        if pod is None and not capacity:   # refused for every GPU, and never for want of one: the same would happen again
+        # refused for every GPU, and never for want of one (a key that may not make pods, 403): the same would happen again
+        if pod is None and not capacity:
             raise Refused("internal", f"RunPod refused to create the pod ({none_free})")
         if pod is None:
             raise LaunchFailed(f"RunPod has none of the {len(c['gpus'])} GPUs free (the last, {none_free})")
         self.pod, self.unknown = pod["id"], False
-        self.usd = float(pod.get("cost") or c["hourly_usd"])
+        if not pod.get("cost"):   # its price is what the reservation is checked against: never assumed
+            raise Refused("internal", f"RunPod did not say what pod {self.pod} costs")
+        self.usd = float(pod["cost"])
         say(f"pod {self.pod}: {(pod.get('gpu') or {}).get('id') or 'a GPU'}, ${self.usd}/h", self.log)
         if self.usd > c["hourly_usd"]:   # its price rose past the list's: the reservation would not cover it
             raise Refused("internal", f"RunPod's price for pod {self.pod} is ${self.usd}/h, above the ${c['hourly_usd']}/h "

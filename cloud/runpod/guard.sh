@@ -3,7 +3,8 @@
 #   bash -s MIN_DRIVER < cloud/runpod/guard.sh       (the oldest NVIDIA driver the nodes' torch runs on, e.g. 580)
 # 1. The pod's removal at its deadline is running: its start command set it (runpodctl, with the pod's own key), the
 #    backstop if the laptop never comes back to delete it. That key is scoped to the pod: it removes the pod, and can
-#    neither list the account's pods nor remove another (both checked on RunPod, 2026-10-25).
+#    neither list the account's pods nor remove another (both checked on RunPod, 2026-10-25; the listing refused by
+#    its REST API v2 too, on real pods, 2026-12-29).
 # 2. No key to the account on the pod: the pod's own key is refused by the API, and there is no RunPod or AWS config.
 set -euo pipefail
 min_driver=$1

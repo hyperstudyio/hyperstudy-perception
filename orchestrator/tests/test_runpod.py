@@ -74,6 +74,8 @@ class FakeRunPod:
                 if method == "POST" and self.path == "/pods":
                     body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                     rp.bodies.append(body)
+                    if "forbidden" in rp.flags:   # a key that may read and not write
+                        return self.answer(403, {"title": "Forbidden", "status": 403, "detail": "this key may not create pods"})
                     if "no-capacity" in rp.flags:
                         return self.answer(400, {"title": "Bad Request", "status": 400, "detail": "This request's fields disagree." if "bad-request" in rp.flags else
                                                  "There are no longer any instances available with the requested specifications. Please refresh and try again."})
@@ -267,6 +269,17 @@ def test_a_request_refused_for_every_gpu_and_never_for_want_of_one_is_not_retrie
     t, _ = task(coord, run_id)
     assert status == "failed" and t["error_code"] == "internal" and "fields disagree" in t["error"]
     assert len(pod.bodies) == len(RunPodBackend.gpus)   # each GPU once: no other attempt
+
+
+def test_a_key_that_may_not_make_pods_is_refused_not_retried_as_no_capacity(tmp_path, pod):
+    pod.flags.add("forbidden")
+    coord = coordinator(tmp_path)
+    doc = graph(tmp_path, rec(tmp_path), place="runpod:cuda")
+    doc["policy"]["retries"] = 1
+    run_id, status = run(coord, doc)
+    t, _ = task(coord, run_id)
+    assert status == "failed" and t["error_code"] == "internal" and "403" in t["error"] and "GPUs free" not in t["error"]
+    assert len(pod.bodies) == len(RunPodBackend.gpus)
 
 
 def test_a_gpu_runpod_has_none_of_is_passed_over_for_the_next(tmp_path, pod):
