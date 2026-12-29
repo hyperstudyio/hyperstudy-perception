@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 
 import pytest
@@ -37,7 +38,7 @@ cd "$FAKE_HOST/home" && HOME="$FAKE_HOST/home" exec /bin/sh -c "$*"
 
 
 class FakeRunPod:
-    """RunPod's REST API as the driver uses it. `flags`: no-capacity (create answers 500), no-answer (create makes the
+    """RunPod's REST API as the driver uses it. `flags`: no-capacity (create answers 400 for every GPU), no-answer (create makes the
     pod but drops the connection), made-then-502 (create makes the pod, then a gateway's 502), slow-create (the pod is
     made 2 s after the create arrives, and only then answered), delete-fails (500 to every DELETE), truncated-once (the
     first DELETE's answer is cut short, and does nothing), truncated-500-once (the same for an error answer), redirect (GET /pods sends the caller to /elsewhere), pricey
@@ -46,6 +47,7 @@ class FakeRunPod:
     def __init__(self, fake_host: Path):
         self.fake_host, self.flags, self.pods, self.bodies, self.headers, self.elsewhere = fake_host, set(), {}, [], [], []
         self.seq = 0
+        self.datacenter = "US-TX-3"   # where its pods are placed
         rp = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -73,11 +75,12 @@ class FakeRunPod:
                     body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                     rp.bodies.append(body)
                     if "no-capacity" in rp.flags:
-                        return self.answer(500, {"error": "create pod: There are no instances currently available"})
+                        return self.answer(400, {"title": "Bad Request", "status": 400, "detail": "no capacity for this GPU in these data centers"})
                     if "slow-create" in rp.flags:
                         time.sleep(2)
                     rp.seq += 1
-                    pod = {"id": f"pod{rp.seq}", "name": body["name"], "costPerHr": 9.99 if "pricey" in rp.flags else 0.27, "polls": 0}
+                    pod = {"id": f"pod{rp.seq}", "name": body["name"], "cost": 9.99 if "pricey" in rp.flags else 0.27, "polls": 0,
+                           "status": "PROVISIONING", "gpu": body["gpu"], "dataCenterId": None}
                     rp.pods[pod["id"]] = pod
                     if "made-then-502" in rp.flags:
                         return self.answer(502, {"error": "bad gateway"})
@@ -92,16 +95,25 @@ class FakeRunPod:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                if method == "GET" and self.path == "/pods":
-                    return self.answer(200, [{"id": p["id"], "name": p["name"]} for p in rp.pods.values()])
+                if method == "GET" and urlsplit(self.path).path == "/pods":
+                    # a page at a time, as RunPod lists them (two a page here)
+                    pods = [{"id": p["id"], "name": p["name"], "status": p.get("status", "RUNNING"), "ssh": {"proxy": None, "direct": None},
+                             "runtime": None} for p in rp.pods.values()]
+                    at = int(parse_qs(urlsplit(self.path).query).get("cursor", ["0"])[0])
+                    more = at + 2 < len(pods)
+                    return self.answer(200, {"pods": pods[at:at + 2],
+                                             "pagination": {"hasNextPage": more, "nextCursor": str(at + 2) if more else None}})
                 pod = rp.pods.get(self.path.removeprefix("/pods/"))
                 if pod is None:
                     return self.answer(404, {"error": "pod not found"})
                 if method == "GET":
                     pod["polls"] += 1
                     ready = pod["polls"] > 1   # an address from the second look on
-                    return self.answer(200, {"id": pod["id"], "name": pod["name"], "costPerHr": 0.27,
-                                             **({"publicIp": "127.0.0.1", "portMappings": {"22": 2222}} if ready else {})})
+                    direct = {"host": "127.0.0.1", "port": 2222, "username": "root", "command": "ssh root@127.0.0.1 -p 2222"}
+                    return self.answer(200, {"id": pod["id"], "name": pod["name"], "cost": 0.27,
+                                             "status": "RUNNING" if ready else "PROVISIONING",
+                                             "dataCenterId": rp.datacenter if ready else None,
+                                             "ssh": {"proxy": None, "direct": direct if ready else None}})
                 if method == "DELETE":
                     if "delete-fails" in rp.flags:
                         return self.answer(500, {"error": "internal"})
@@ -175,9 +187,10 @@ def test_a_node_runs_on_a_pod_made_for_it_checked_before_anything_is_sent_and_de
     assert status == "succeeded", log_of(coord, run_id)
     body = pod.bodies[0]
     # Secure Cloud in the US, Canada or Europe (never elsewhere), any of the GPUs (the cheapest first), its own disk only
-    assert body["cloudType"] == "SECURE" and all(d.startswith(("US-", "CA-", "EU-", "EUR-")) for d in body["dataCenterIds"])
+    assert body["cloud"] == "SECURE" and all(d.startswith(("US-", "CA-", "EU-", "EUR-")) for d in body["dataCenterIds"])
     assert list(RunPodBackend.gpus.values()) == sorted(RunPodBackend.gpus.values())
-    assert body["gpuTypeIds"] == list(RunPodBackend.gpus) and body["gpuTypePriority"] == "custom" and body["volumeInGb"] == 0
+    assert body["gpu"] == {"id": next(iter(RunPodBackend.gpus)), "count": 1} and "mounts" not in body and body["ports"] == ["22/tcp"]
+    assert body["image"] == RunPodBackend.image and body["disk"] == RunPodBackend.disk_gb
     # named for the attempt, with its deadline (a later launch deletes it once that has passed)
     assert body["name"].startswith("perception-") and abs(int(body["name"].rsplit("-d", 1)[1]) - (started + 1800)) < 30
     # reached with a key made for the attempt: its public half is what the pod was given
@@ -185,14 +198,14 @@ def test_a_node_runs_on_a_pod_made_for_it_checked_before_anything_is_sent_and_de
     assert body["env"] == {"PUBLIC_KEY": (attempt / "ssh" / "id_ed25519.pub").read_text().strip()}
     # its removal at its deadline (a minute early) set by its start command, before the image's own start
     deadline = int(body["name"].rsplit("-d", 1)[1])
-    assert body["dockerStartCmd"] == ["bash", "-c", removal_at_boot(deadline - 60, RunPodBackend.start)]
+    assert body["cmd"] == ["bash", "-c", removal_at_boot(deadline - 60, RunPodBackend.start)]
     options = (pod.fake_host / "ssh-options").read_text()
     assert f"-i {attempt / 'ssh' / 'id_ed25519'}" in options and "-p 2222" in options
     assert all(h.get("User-Agent") == "hyperstudy-perception" for h in pod.headers)   # Cloudflare refuses Python's own
     ev = events(pod.fake_host)
     # the guard is given the oldest NVIDIA driver the nodes' CUDA 13 torch runs on (RunPod's own CUDA filter is not used:
     # it would exclude hosts that report 13.2)
-    assert "allowedCudaVersions" not in body
+    assert "allowedCudaVersions" not in body["gpu"]
     create, guard, setup = ev.index("api POST /pods"), ev.index("guard 580"), ev.index("setup")
     first_send = next(i for i, e in enumerate(ev) if "objects" in e or "code/" in e)
     delete = ev.index("api DELETE /pods/pod1")
@@ -235,12 +248,43 @@ def test_no_capacity_is_retried_and_nothing_is_deleted_or_charged(tmp_path, pod)
     doc["policy"]["retries"] = 1
     run_id, status = run(coord, doc)
     assert status == "failed"
-    assert len(pod.bodies) == 2   # another attempt: capacity comes and goes
+    # each GPU asked for in turn, the cheapest first, and all of them again in another attempt: capacity comes and goes
+    assert [b["gpu"]["id"] for b in pod.bodies] == 2 * list(RunPodBackend.gpus)
     assert not any(e.startswith("api DELETE") for e in events(pod.fake_host))
     t, _ = task(coord, run_id)
     assert t["error_code"] == "transient"
     assert coord.store.db.execute("SELECT spent_usd FROM runs WHERE id=?", (run_id,)).fetchone()[0] == 0
-    assert "no instances currently available" in log_of(coord, run_id)
+    assert f"RunPod has none of the {len(RunPodBackend.gpus)} GPUs free" in log_of(coord, run_id)
+
+
+def test_a_gpu_runpod_has_none_of_is_passed_over_for_the_next(tmp_path, pod):
+    pod.flags.add("no-capacity")
+    coord = coordinator(tmp_path)
+    class Bodies(list):   # capacity for the third GPU only
+        def append(self, body):
+            list.append(self, body)
+            (pod.flags.discard if len(self) == 3 else pod.flags.add)("no-capacity")
+    pod.bodies = Bodies()
+    run_id, status = run(coord, graph(tmp_path, rec(tmp_path), place="runpod:cuda"))
+    assert status == "succeeded", log_of(coord, run_id)
+    assert [b["gpu"]["id"] for b in pod.bodies] == list(RunPodBackend.gpus)[:3] and not pod.pods
+
+
+def test_a_pod_placed_outside_the_datacenters_asked_for_gets_nothing_and_is_deleted(tmp_path, pod):
+    pod.datacenter = "AP-JP-1"
+    coord = coordinator(tmp_path)
+    run_id, status = run(coord, graph(tmp_path, rec(tmp_path), place="runpod:cuda"))
+    assert status == "failed" and not pod.pods
+    ev = events(pod.fake_host)
+    assert not any("objects" in e or "code/" in e for e in ev) and "guard 580" not in ev
+    assert "placed in AP-JP-1" in log_of(coord, run_id)
+
+
+def test_every_page_of_the_pods_is_listed(tmp_path, pod):
+    from perception.runpod import RunPod
+    pod.pods = {f"p{i}": {"id": f"p{i}", "name": f"n{i}", "polls": 0} for i in range(5)}
+    pod.pods["gone"] = {"id": "gone", "name": "gone", "status": "TERMINATED", "polls": 0}
+    assert [p["id"] for p in RunPod(KEY, pod.url).pods()] == [f"p{i}" for i in range(5)]
 
 
 def test_a_pod_whose_creation_got_no_answer_is_found_by_its_name_and_deleted(tmp_path, pod):

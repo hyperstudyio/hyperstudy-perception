@@ -95,10 +95,10 @@ def test_a_run_on_a_pod_made_for_it_is_imported_and_the_pod_deleted(tmp_path, ru
     [made] = of(out, "pod")
     # the pod: the cheaper GPUs, its own disk, its removal at its deadline set from its first moment (in its name too)
     [body] = runpod.bodies
-    assert set(body["gpuTypeIds"]) == set(pod_run.GPUS) and max(pod_run.GPUS.values()) <= 0.60
-    assert body["containerDiskInGb"] == pod_run.DISK_GB and body["volumeInGb"] == 0 and body["cloudType"] == "SECURE"
+    assert body["gpu"] == {"id": next(iter(pod_run.GPUS)), "count": 1} and max(pod_run.GPUS.values()) <= 0.60
+    assert body["disk"] == pod_run.DISK_GB and "mounts" not in body and body["cloud"] == "SECURE"
     assert body["name"] == f"perception-{run.rsplit('-', 1)[-1]}-run-d{made['deadline_at']}"
-    assert body["dockerStartCmd"] == ["bash", "-c", removal_at_boot(made["deadline_at"] - 60, pod_run.RunPodBackend.start)]
+    assert body["cmd"] == ["bash", "-c", removal_at_boot(made["deadline_at"] - 60, pod_run.RunPodBackend.start)]
     # checked (guard.sh) before anything was sent, then the run there, imported, and the pod deleted
     ev = events(tmp_path / "host")
     assert ev.index("guard 580") < ev.index("setup") < next(i for i, e in enumerate(ev) if "rsync" in e or "remote_coordinator" in e)

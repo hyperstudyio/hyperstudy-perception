@@ -19,9 +19,10 @@ RUN apt-get update \
       > /etc/ssh/sshd_config.d/perception.conf \
  && { grep -q '^Include /etc/ssh/sshd_config.d' /etc/ssh/sshd_config || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config; }
 
-# runpodctl 3, for the pod's removal at its deadline with its own key (remote_driver.removal_at_boot)
-ARG RUNPODCTL=3.0.1
-ARG RUNPODCTL_SHA256=b66d11eca8cacbf18a2de6943c6e18a79ffbdc8a3c30aa13a49dc6cfc15d4239
+# runpodctl 3, for the pod's removal at its deadline with its own key (pod_session.removal_at_boot). 3.2.0: all of it
+# on RunPod's REST API v2 (3.0.1 deleted a pod through v2 already, and did the rest through v1, retired 2026-11-15)
+ARG RUNPODCTL=3.2.0
+ARG RUNPODCTL_SHA256=0e309c582d0434708dbbff4222849de278949646ac71b33e2b32975727d51604
 RUN curl -fsSL -o /usr/local/bin/runpodctl https://github.com/runpod/runpodctl/releases/download/v${RUNPODCTL}/runpodctl-linux-amd64 \
  && echo "${RUNPODCTL_SHA256}  /usr/local/bin/runpodctl" | sha256sum -c - \
  && chmod 755 /usr/local/bin/runpodctl

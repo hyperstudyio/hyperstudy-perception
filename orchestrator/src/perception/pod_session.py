@@ -1,8 +1,8 @@
 """A RunPod pod made for one job, and deleted after it: a step's attempt (remote_driver, the RunPod backend) or a whole
 run coordinated there (remote_run, `perception remote run runpod`: run-anywhere phase 10).
 
-Created through RunPod's API with the account key, which stays in this process: any of several GPUs, in any of the US,
-Canadian and European datacenters (whichever RunPod has free), with its own disk only (no network volume: nothing
+Created through RunPod's API with the account key, which stays in this process: the first of several GPUs RunPod has
+free (asked for one at a time, the cheapest first), in any of the US, Canadian and European datacenters, with its own disk only (no network volume: nothing
 outlives it). Its start command sets its removal at its deadline before anything else runs (removal_at_boot, with the
 pod's own key, scoped to that pod), and its name carries the deadline, so a later launch deletes it if nothing else did
 (sweep). It is reached over ssh with a key made for it, its host key pinned in a file of its own, and nothing of this
@@ -92,7 +92,7 @@ class PodSession:
         """Create the pod named `name` plus its deadline, wait for its SSH port, probe it like a host and run guard.sh
         there before anything is sent. Returns its capabilities and root (hosts.probe's)."""
         from .hosts import HostError, probe
-        from .runpod import RunPodError
+        from .runpod import RunPodError, ssh_address
         c = self.c
         self.sweep()
         self.deadline_at = int(time.time() + c["deadline_s"] - (time.monotonic() - self.started))
@@ -103,29 +103,39 @@ class PodSession:
         if not key.exists():
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "perception", "-f", str(key)],
                            check=True, capture_output=True, stdin=subprocess.DEVNULL)
-        body = {"name": self.name, "imageName": c["image"], "gpuTypeIds": c["gpus"], "gpuTypePriority": "custom",
-                "gpuCount": 1, "cloudType": "SECURE", "dataCenterIds": c["datacenters"], "dataCenterPriority": "availability",
-                # its own disk only: no volume, so nothing (the inputs above all) outlives the pod
-                "containerDiskInGb": c["disk_gb"], "volumeInGb": 0, "ports": ["22/tcp"],
+        body = {"name": self.name, "image": c["image"], "cloud": "SECURE", "dataCenterIds": c["datacenters"],
+                # its own disk only: no mounts, so no volume, and nothing (the inputs above all) outlives the pod
+                "disk": c["disk_gb"], "ports": ["22/tcp"],
                 "env": {"PUBLIC_KEY": (self.keys / "id_ed25519.pub").read_text().strip()},
-                # no allowedCudaVersions: its values stop at 13.0 and match a host's exactly, so it excludes the hosts that
-                # report 13.2 (driver 595; checked 2026-10-25). guard.sh checks the driver instead
-                "dockerStartCmd": ["bash", "-c", removal_at_boot(self.deadline_at - 60, c["start"])]}
-        self.unknown = True   # until RunPod answers, a pod may exist that only its name can find
-        try:
-            pod = self.api.create_pod(body)
-        except RunPodError as e:
-            # only a 4xx, a create never sent (this laptop offline) and RunPod's answer when none of the GPUs is free (a
-            # 500) prove no pod was made; any other failure may come after it was made (a gateway's 502): teardown looks
-            # for it by its name
-            if e.nothing_done or "no instances currently available" in str(e):
-                self.unknown = False
-            if e.nothing_done and e.sent:   # RunPod refused it: the same would happen again
-                raise Refused("internal", f"RunPod refused to create the pod: {e}")
-            raise LaunchFailed(f"RunPod did not start a pod: {e}")
+                # no gpu.allowedCudaVersions: its values match a host's exactly, so it excludes the hosts that report a
+                # later one (13.2, driver 595; checked 2026-10-25). guard.sh checks the driver instead
+                "cmd": ["bash", "-c", removal_at_boot(self.deadline_at - 60, c["start"])]}
+        # a pod is one GPU type's: each is asked for in turn (the cheapest first) until RunPod has one free
+        pod, none_free = None, ""
+        for gpu in c["gpus"]:
+            self.unknown = True   # until RunPod answers, a pod may exist that only its name can find
+            try:
+                pod = self.api.create_pod({**body, "gpu": {"id": gpu, "count": 1}})
+                break
+            except RunPodError as e:
+                # only a 4xx and a create never sent (this laptop offline) prove no pod was made; any other failure may
+                # come after it was made (a gateway's 502): teardown looks for it by its name, and no other is asked for
+                if e.nothing_done:
+                    self.unknown = False
+                # RunPod could not place this GPU in these datacenters (400), or the account may not have it (403):
+                # the next may do. A 400 is also RunPod's answer to a request whose fields disagree, which every GPU
+                # gets alike: said with RunPod's own words once none is left
+                if e.status in (400, 403):
+                    none_free = f"{gpu}: {e}"
+                    continue
+                if e.nothing_done and e.sent:   # RunPod refused it: the same would happen again
+                    raise Refused("internal", f"RunPod refused to create the pod: {e}")
+                raise LaunchFailed(f"RunPod did not start a pod: {e}")
+        if pod is None:
+            raise LaunchFailed(f"RunPod has none of the {len(c['gpus'])} GPUs free (the last, {none_free})")
         self.pod, self.unknown = pod["id"], False
-        self.usd = float(pod.get("costPerHr") or c["hourly_usd"])
-        say(f"pod {self.pod}: ${self.usd}/h", self.log)
+        self.usd = float(pod.get("cost") or c["hourly_usd"])
+        say(f"pod {self.pod}: {(pod.get('gpu') or {}).get('id') or 'a GPU'}, ${self.usd}/h", self.log)
         if self.usd > c["hourly_usd"]:   # its price rose past the list's: the reservation would not cover it
             raise Refused("internal", f"RunPod's price for pod {self.pod} is ${self.usd}/h, above the ${c['hourly_usd']}/h "
                                       "reserved for it: perception's RunPod price list needs updating")
@@ -138,13 +148,19 @@ class PodSession:
                 p = {}   # no answer this time: the launch's time limit still applies
             if p is None:
                 raise LaunchFailed(f"pod {self.pod} went away while it was starting")
-            if p.get("publicIp") and (p.get("portMappings") or {}).get("22"):
+            if p.get("status") == "ERROR":
+                raise LaunchFailed(f"pod {self.pod} could not start (RunPod says ERROR)")
+            # the datacenters asked for are a preference to RunPod: a pod placed anywhere else is not used
+            if p.get("dataCenterId") and p["dataCenterId"] not in c["datacenters"]:
+                raise LaunchFailed(f"pod {self.pod} was placed in {p['dataCenterId']}, not one of the datacenters asked for")
+            address = ssh_address(p)
+            if address:
                 break
             if time.monotonic() - self.started > c["launch_s"]:
                 raise LaunchFailed(f"pod {self.pod} had no SSH address after {c['launch_s'] / 60:.0f} min")
             time.sleep(POLL_S)
-        self.dest = f"root@{p['publicIp']}"
-        self.ssh = pod_ssh(self.keys, int(p["portMappings"]["22"]))
+        self.dest = f"root@{address[0]}"
+        self.ssh = pod_ssh(self.keys, address[1])
         while True:   # its sshd starts a moment after the port is mapped
             try:
                 if self.sh("true", check=False, timeout=60).returncode == 0:
