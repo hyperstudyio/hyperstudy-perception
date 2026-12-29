@@ -721,3 +721,26 @@ def test_the_image_starts_on_runpods_cached_base_pinned_by_its_digest():
     # its hosts keep that image: a pod then pulls only the small layers on top (an image of its own took 145 s to start)
     first = next(l for l in (IMAGE / "Dockerfile").read_text().splitlines() if l.startswith("FROM "))
     assert first.startswith("FROM runpod/pytorch:") and "@sha256:" in first
+
+
+def test_the_guard_asks_the_address_the_client_does():
+    """guard.sh runs on the pod with no PERCEPTION_RUNPOD_API: its own default is RunPod's address, the client's (v1's
+    retirement left the guard asking an address that no longer existed, which turned every pod away)."""
+    import re
+    from perception import runpod
+    [default] = re.findall(r"\$\{PERCEPTION_RUNPOD_API:-([^}]+)\}", GUARD.read_text())
+    assert default == runpod.API
+
+
+def test_a_pod_told_of_as_terminated_is_gone_and_its_address_is_a_running_pods(monkeypatch):
+    from perception.runpod import RunPod, ssh_address
+    api = RunPod(KEY, "http://unused")
+    monkeypatch.setattr(api, "call", lambda method, path, body=None: {"id": "p", "status": "TERMINATED"})
+    assert api.pod("p") is None
+    direct = {"host": "203.0.113.5", "port": 40121, "username": "root", "command": "ssh"}
+    assert ssh_address({"status": "RUNNING", "ssh": {"direct": direct}}) == ("203.0.113.5", 40121)
+    assert ssh_address({"status": "EXITED", "ssh": {"direct": direct}}) is None   # an address can outlast a stop
+    # the same mapping as its runtime reports it, when ssh.direct is not there
+    ports = [{"ip": "100.65.0.1", "private": 19123, "public": 60746, "type": "http"}, {"ip": "203.0.113.5", "private": 22, "public": 40121, "type": "tcp"}]
+    assert ssh_address({"status": "RUNNING", "ssh": {"direct": None}, "runtime": {"ports": ports}}) == ("203.0.113.5", 40121)
+    assert ssh_address({"status": "RUNNING", "ssh": {"direct": None}, "runtime": None}) is None
