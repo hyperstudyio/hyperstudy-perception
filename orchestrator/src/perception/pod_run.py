@@ -38,9 +38,11 @@ PER_VIDEO_S = 12
 LINGER_S = 30 * 60
 MIN_DEADLINE_S = 60 * 60
 UNKNOWN_LENGTH_S = 60 * 60   # a run whose length is not known (an input that is not a video): its steps' time and units
-# a whole run's pod: the RunPod backend's GPUs up to $0.60/h (not the L4 or the A6000, $0.69 since late 2026), so the reservation of a short clip's run leaves room for
-# its API steps under the full graph's $1.50; of those, the ones with the memory the run's steps need (gpus_for)
-GPUS = {name: usd for name, usd in RunPodBackend.gpus.items() if usd <= 0.60}
+# a whole run's pod: the RunPod backend's GPUs up to $0.70/h (the L4 and the A6000 among them, $0.69 since late 2026):
+# a run is reserved at the dearest of them and charged at the price of the one it got. The app adds the reservation
+# to the run's cap, so its API steps keep theirs; from the command line a 4 minute clip's run reserves $1.24 of the
+# full graph's $1.50 (--max-cost-usd raises it). Of those GPUs, the ones with the memory the run's steps need (gpus_for)
+GPUS = {name: usd for name, usd in RunPodBackend.gpus.items() if usd <= 0.70}
 DISK_GB = 100   # every step's environment and the gated weights, with the video and what the steps make (estimate)
 # the run's keys a pod is never given, whatever its steps declare: the accounts' own (they make and delete machines);
 # a step that declares one is refused before any pod is made

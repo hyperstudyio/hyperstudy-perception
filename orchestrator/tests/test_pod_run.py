@@ -95,7 +95,7 @@ def test_a_run_on_a_pod_made_for_it_is_imported_and_the_pod_deleted(tmp_path, ru
     [made] = of(out, "pod")
     # the pod: the cheaper GPUs, its own disk, its removal at its deadline set from its first moment (in its name too)
     [body] = runpod.bodies
-    assert body["gpu"] == {"id": next(iter(pod_run.GPUS)), "count": 1} and max(pod_run.GPUS.values()) <= 0.60
+    assert body["gpu"] == {"id": next(iter(pod_run.GPUS)), "count": 1} and max(pod_run.GPUS.values()) <= 0.70
     assert body["disk"] == pod_run.DISK_GB and "mounts" not in body and body["cloud"] == "SECURE"
     assert body["name"] == f"perception-{run.rsplit('-', 1)[-1]}-run-d{made['deadline_at']}"
     assert body["cmd"] == ["bash", "-c", removal_at_boot(made["deadline_at"] - 60, pod_run.RunPodBackend.start)]
@@ -234,13 +234,13 @@ def test_the_imported_run_keeps_the_cap_it_was_given(tmp_path, runpod, capsys):
 
 
 def test_a_pods_gpus_have_the_memory_the_graphs_steps_need():
-    """Only GPUs with at least the largest minimum_vram_gb of the graph's CUDA runners, up to $0.60/h: the sounds step
+    """Only GPUs with at least the largest minimum_vram_gb of the graph's CUDA runners, up to $0.70/h: the sounds step
     needs 23 GB for its longest piece (measured on an RTX 3090, 2026-10-31), so the 20 GB cards and the L4 are not
     offered for the full graph; reserved at the dearest of those left."""
     from perception.backends.cloud import RunPodBackend
     assert set(RunPodBackend.gpus) == set(RunPodBackend.gpu_vram_gb)
     gpus = pod_run.gpus_for(23)
-    assert gpus and all(RunPodBackend.gpu_vram_gb[g] >= 23 and usd <= 0.60 for g, usd in gpus.items())
+    assert gpus and all(RunPodBackend.gpu_vram_gb[g] >= 23 and usd <= 0.70 for g, usd in gpus.items())
     assert not {"NVIDIA RTX A4500", "NVIDIA RTX 4000 Ada Generation", "NVIDIA L4"} & set(gpus)
     assert set(pod_run.gpus_for(0)) == set(pod_run.GPUS) and pod_run.hourly_usd(gpus) == max(gpus.values())
     assert pod_run.gpus_for(500) == {}
