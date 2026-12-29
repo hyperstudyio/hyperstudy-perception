@@ -150,14 +150,17 @@ class PodSession:
                 raise LaunchFailed(f"pod {self.pod} went away while it was starting")
             if p.get("status") == "ERROR":
                 raise LaunchFailed(f"pod {self.pod} could not start (RunPod says ERROR)")
-            # the datacenters asked for are a preference to RunPod: a pod placed anywhere else is not used
-            if p.get("dataCenterId") and p["dataCenterId"] not in c["datacenters"]:
-                raise LaunchFailed(f"pod {self.pod} was placed in {p['dataCenterId']}, not one of the datacenters asked for")
+            # the datacenters asked for are a preference to RunPod: a pod placed anywhere else is not used, and neither
+            # is one RunPod has not said the datacenter of (waited for, like its address)
+            where = p.get("dataCenterId")
+            if where and where not in c["datacenters"]:
+                raise LaunchFailed(f"pod {self.pod} was placed in {where}, not one of the datacenters asked for")
             address = ssh_address(p)
-            if address:
+            if address and where:
                 break
             if time.monotonic() - self.started > c["launch_s"]:
-                raise LaunchFailed(f"pod {self.pod} had no SSH address after {c['launch_s'] / 60:.0f} min")
+                raise LaunchFailed(f"pod {self.pod} had no SSH address after {c['launch_s'] / 60:.0f} min" if not address else
+                                   f"RunPod did not say which datacenter pod {self.pod} is in after {c['launch_s'] / 60:.0f} min")
             time.sleep(POLL_S)
         self.dest = f"root@{address[0]}"
         self.ssh = pod_ssh(self.keys, address[1])

@@ -145,7 +145,7 @@ class RunPodBackend(CloudBackend):
     # added; software only. Its tag is tag.py's, from what goes into it (a test checks they agree)
     image_tag = "a360abbcd6f0"
     # and the digest of the build that was measured: a rebuild under the same tag (apt's versions move) is never pulled
-    image_digest = "sha256:472c7316c3bb200d88948b43acbb4afd054f9d56621f869d700a6680884e234a"
+    image_digest = "sha256:0bdaa4ca9ced8cd49cf8e3f749c5bcf8c3cfedbb47465493acf1fa8b16e8facf"
     # under the repository's owner, where .github/workflows/runpod-image.yml pushes it (a test checks)
     image = f"ghcr.io/hyperstudyio/perception-runpod:{image_tag}@{image_digest}"
     start = "/perception-start.sh"   # its own start (host keys, PUBLIC_KEY, sshd), run after the pod's removal is set
