@@ -126,7 +126,8 @@ class PodSession:
                 # available with the requested specifications"; seen 2026-12-29), or the account may not have it (403):
                 # the next may do. A 400 is also RunPod's answer to a request whose fields disagree, which every GPU
                 # gets alike
-                if e.status in (400, 403):
+                # A GPU RunPod no longer has at all (422, "Unknown GPU type") is passed over too: the list is of a day
+                if e.status in (400, 403) or (e.status == 422 and "Unknown GPU type" in str(e)):
                     none_free = f"{gpu}: {e}"
                     capacity = capacity or "instances available" in str(e)
                     say(f"no {gpu.removeprefix('NVIDIA ')} ({e})", self.log)

@@ -48,6 +48,7 @@ class FakeRunPod:
         self.fake_host, self.flags, self.pods, self.bodies, self.headers, self.elsewhere = fake_host, set(), {}, [], [], []
         self.seq = 0
         self.datacenter = "US-TX-3"   # where its pods are placed
+        self.unknown_gpus = set()
         rp = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -74,6 +75,8 @@ class FakeRunPod:
                 if method == "POST" and self.path == "/pods":
                     body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                     rp.bodies.append(body)
+                    if body["gpu"]["id"] in rp.unknown_gpus:   # one RunPod no longer has
+                        return self.answer(422, {"title": "Unprocessable Entity", "status": 422, "detail": f"Unknown GPU type: {body['gpu']['id']}"})
                     if "forbidden" in rp.flags:   # a key that may read and not write
                         return self.answer(403, {"title": "Forbidden", "status": 403, "detail": "this key may not create pods"})
                     if "no-capacity" in rp.flags:
@@ -280,6 +283,14 @@ def test_a_key_that_may_not_make_pods_is_refused_not_retried_as_no_capacity(tmp_
     t, _ = task(coord, run_id)
     assert status == "failed" and t["error_code"] == "internal" and "403" in t["error"] and "GPUs free" not in t["error"]
     assert len(pod.bodies) == len(RunPodBackend.gpus)
+
+
+def test_a_gpu_runpod_no_longer_has_is_passed_over_for_the_next(tmp_path, pod):
+    pod.unknown_gpus = {next(iter(RunPodBackend.gpus))}
+    coord = coordinator(tmp_path)
+    run_id, status = run(coord, graph(tmp_path, rec(tmp_path), place="runpod:cuda"))
+    assert status == "succeeded", log_of(coord, run_id)
+    assert [b["gpu"]["id"] for b in pod.bodies] == list(RunPodBackend.gpus)[:2] and "Unknown GPU type" in log_of(coord, run_id)
 
 
 def test_a_gpu_runpod_has_none_of_is_passed_over_for_the_next(tmp_path, pod):
