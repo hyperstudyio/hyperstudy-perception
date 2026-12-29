@@ -143,34 +143,36 @@ class RunPodBackend(CloudBackend):
     guard = REPO / "cloud" / "runpod" / "guard.sh"
     # perception's own image (cloud/runpod/image): RunPod's cached PyTorch image with ffmpeg, rsync, uv and runpodctl 3
     # added; software only. Its tag is tag.py's, from what goes into it (a test checks they agree)
-    image_tag = "efba77cf5632"
+    image_tag = "a360abbcd6f0"
     # and the digest of the build that was measured: a rebuild under the same tag (apt's versions move) is never pulled
-    image_digest = "sha256:472c7316c3bb200d88948b43acbb4afd054f9d56621f869d700a6680884e234a"
+    image_digest = "sha256:0bdaa4ca9ced8cd49cf8e3f749c5bcf8c3cfedbb47465493acf1fa8b16e8facf"
     # under the repository's owner, where .github/workflows/runpod-image.yml pushes it (a test checks)
     image = f"ghcr.io/hyperstudyio/perception-runpod:{image_tag}@{image_digest}"
     start = "/perception-start.sh"   # its own start (host keys, PUBLIC_KEY, sshd), run after the pod's removal is set
-    # Secure Cloud prices on 2026-10-24 (RunPod's gpuTypes securePrice), the order RunPod tries them in: the cheap ones
-    # first, the dearer ones when none of those is free (capacity for any one type comes and goes). Ampere, Ada and
-    # Blackwell (the nodes' torch is built for CUDA 13, which has Blackwell's kernels); not MIG slices of one.
+    # Secure Cloud prices on 2026-12-29 (RunPod's catalog: GET /v2/catalog/gpus, price.secure), the order they are asked
+    # for in: the cheap ones first, the dearer ones when none of those is free (capacity for any one type comes and
+    # goes). Ampere, Ada and Blackwell (the nodes' torch is built for CUDA 13, which has Blackwell's kernels); not MIG
+    # slices of one. (The RTX PRO 6000 Blackwell Max-Q left Secure Cloud; the L4, A6000, 6000 Ada and 5090 cost more.)
     gpus = {"NVIDIA RTX A4500": 0.25, "NVIDIA RTX A5000": 0.27, "NVIDIA RTX 4000 Ada Generation": 0.28,
-            "NVIDIA GeForce RTX 3090": 0.50, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition": 0.50,
-            "NVIDIA RTX PRO 4000 Blackwell": 0.57, "NVIDIA A40": 0.59, "NVIDIA L4": 0.59, "NVIDIA RTX A6000": 0.59,
-            "NVIDIA RTX PRO 4500 Blackwell": 0.72, "NVIDIA L40": 0.82,
-            "NVIDIA GeForce RTX 4090": 0.89, "NVIDIA RTX PRO 5000 Blackwell": 0.96, "NVIDIA RTX 6000 Ada Generation": 0.99,
-            "NVIDIA L40S": 1.09, "NVIDIA GeForce RTX 5090": 1.19}
+            "NVIDIA GeForce RTX 3090": 0.50, "NVIDIA RTX PRO 4000 Blackwell": 0.57, "NVIDIA A40": 0.59,
+            "NVIDIA L4": 0.69, "NVIDIA RTX A6000": 0.69, "NVIDIA RTX PRO 4500 Blackwell": 0.72, "NVIDIA L40": 0.82,
+            "NVIDIA GeForce RTX 4090": 0.89, "NVIDIA RTX PRO 5000 Blackwell": 0.96, "NVIDIA RTX 6000 Ada Generation": 1.09,
+            "NVIDIA L40S": 1.09, "NVIDIA GeForce RTX 5090": 1.39}
     # each one's memory as nvidia-smi reports it (GB; the probe's memory_gb), against the steps' minimum_vram_gb: a "24 GB"
     # card reports 24 or 23.99, an L4 22.5, a "48 GB" A40, L40 or L40S 45
     gpu_vram_gb = {"NVIDIA RTX A4500": 20, "NVIDIA RTX A5000": 24, "NVIDIA RTX 4000 Ada Generation": 20,
-                   "NVIDIA GeForce RTX 3090": 24, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition": 95.6,
+                   "NVIDIA GeForce RTX 3090": 24,
                    "NVIDIA RTX PRO 4000 Blackwell": 24, "NVIDIA A40": 45, "NVIDIA L4": 22.5, "NVIDIA RTX A6000": 48,
                    "NVIDIA RTX PRO 4500 Blackwell": 32, "NVIDIA L40": 45, "NVIDIA GeForce RTX 4090": 24,
                    "NVIDIA RTX PRO 5000 Blackwell": 48, "NVIDIA RTX 6000 Ada Generation": 48, "NVIDIA L40S": 45,
                    "NVIDIA GeForce RTX 5090": 31.8}
-    # datacenters in the US, Canada and Europe, whichever has a GPU free: those RunPod's REST API accepts (its schema's
-    # enum, 2026-10-25; gpus above are in its enum too)
-    datacenters = ["US-CA-2", "US-DE-1", "US-GA-1", "US-GA-2", "US-IL-1", "US-KS-2", "US-KS-3", "US-MD-1", "US-MO-1", "US-MO-2",
-                   "US-NC-1", "US-TX-1", "US-TX-3", "US-TX-4", "US-WA-1", "CA-MTL-1", "CA-MTL-2", "CA-MTL-3",
-                   "EU-CZ-1", "EU-FR-1", "EU-NL-1", "EU-RO-1", "EU-SE-1", "EUR-IS-1", "EUR-IS-2", "EUR-IS-3", "EUR-NO-1"]
+    # datacenters in the US, Canada and Europe, whichever has the GPU free: those RunPod's catalog lists
+    # (GET /v2/catalog/datacenters, 2026-12-29; gpus above are its GPU ids too)
+    datacenters = ["US-CA-2", "US-CO-1", "US-GA-2", "US-IL-1", "US-KS-2", "US-MD-1", "US-MO-1", "US-MO-2", "US-NC-1", "US-NC-2",
+                   "US-NC-3", "US-NE-1", "US-PA-1", "US-TX-3", "US-TX-4", "US-WA-1", "US-WA-2",
+                   "CA-MTL-1", "CA-MTL-3", "CA-MTL-4", "CA-WPG-1",
+                   "EU-CZ-1", "EU-FR-1", "EU-NL-1", "EU-RO-1", "EU-SE-1", "EUR-IS-1", "EUR-IS-2", "EUR-IS-3", "EUR-IS-4", "EUR-IS-5",
+                   "EUR-NO-1", "EUR-NO-2"]
     disk_gb = 40   # the container's disk: the node's environment, weights and inputs
     # the nodes' torch is PyPI's CUDA 13 build (envs/faces/uv.lock): an NVIDIA driver of 580 or later (guard.sh)
     min_driver = 580

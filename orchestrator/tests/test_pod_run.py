@@ -95,10 +95,10 @@ def test_a_run_on_a_pod_made_for_it_is_imported_and_the_pod_deleted(tmp_path, ru
     [made] = of(out, "pod")
     # the pod: the cheaper GPUs, its own disk, its removal at its deadline set from its first moment (in its name too)
     [body] = runpod.bodies
-    assert set(body["gpuTypeIds"]) == set(pod_run.GPUS) and max(pod_run.GPUS.values()) <= 0.60
-    assert body["containerDiskInGb"] == pod_run.DISK_GB and body["volumeInGb"] == 0 and body["cloudType"] == "SECURE"
+    assert body["gpu"] == {"id": next(iter(pod_run.GPUS)), "count": 1} and max(pod_run.GPUS.values()) <= 0.70
+    assert body["disk"] == pod_run.DISK_GB and "mounts" not in body and body["cloud"] == "SECURE"
     assert body["name"] == f"perception-{run.rsplit('-', 1)[-1]}-run-d{made['deadline_at']}"
-    assert body["dockerStartCmd"] == ["bash", "-c", removal_at_boot(made["deadline_at"] - 60, pod_run.RunPodBackend.start)]
+    assert body["cmd"] == ["bash", "-c", removal_at_boot(made["deadline_at"] - 60, pod_run.RunPodBackend.start)]
     # checked (guard.sh) before anything was sent, then the run there, imported, and the pod deleted
     ev = events(tmp_path / "host")
     assert ev.index("guard 580") < ev.index("setup") < next(i for i, e in enumerate(ev) if "rsync" in e or "remote_coordinator" in e)
@@ -234,13 +234,13 @@ def test_the_imported_run_keeps_the_cap_it_was_given(tmp_path, runpod, capsys):
 
 
 def test_a_pods_gpus_have_the_memory_the_graphs_steps_need():
-    """Only GPUs with at least the largest minimum_vram_gb of the graph's CUDA runners, up to $0.60/h: the sounds step
+    """Only GPUs with at least the largest minimum_vram_gb of the graph's CUDA runners, up to $0.70/h: the sounds step
     needs 23 GB for its longest piece (measured on an RTX 3090, 2026-10-31), so the 20 GB cards and the L4 are not
     offered for the full graph; reserved at the dearest of those left."""
     from perception.backends.cloud import RunPodBackend
     assert set(RunPodBackend.gpus) == set(RunPodBackend.gpu_vram_gb)
     gpus = pod_run.gpus_for(23)
-    assert gpus and all(RunPodBackend.gpu_vram_gb[g] >= 23 and usd <= 0.60 for g, usd in gpus.items())
+    assert gpus and all(RunPodBackend.gpu_vram_gb[g] >= 23 and usd <= 0.70 for g, usd in gpus.items())
     assert not {"NVIDIA RTX A4500", "NVIDIA RTX 4000 Ada Generation", "NVIDIA L4"} & set(gpus)
     assert set(pod_run.gpus_for(0)) == set(pod_run.GPUS) and pod_run.hourly_usd(gpus) == max(gpus.values())
     assert pod_run.gpus_for(500) == {}
@@ -566,3 +566,11 @@ def test_a_run_not_yet_answered_by_its_pod_is_not_lost_when_the_pod_has_none(tmp
     assert "no run" in of(out, "error")[0]["problems"][0]
     code, out = perception(capsys, "remote", "cancel", "runpod", run)
     assert not runpod.pods
+
+
+def test_a_record_naming_a_gpu_the_list_no_longer_has_still_gives_a_spec():
+    """A pod made by an earlier version may name a GPU since dropped from the list: its delete must not fail on it."""
+    gone = "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"
+    assert gone not in pod_run.GPUS
+    assert pod_run.spec(3600, [gone, "NVIDIA A40"])["gpus"] == ["NVIDIA A40"]
+    assert pod_run.spec(3600, [gone])["gpus"] == list(pod_run.GPUS)
