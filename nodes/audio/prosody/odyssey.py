@@ -38,6 +38,12 @@ EPSILON = 0.000001
 RATE = 16000
 # WavLM's convolutional feature encoder needs 400 samples (25 ms) for one frame: a shorter clip has no output
 MIN_SAMPLES = 400
+# The longest clip in one pass, 30 s. WavLM attends over all of a clip, so a pass's memory grows with the square of its
+# length: on CUDA 1.44 GB for 10 s, 1.93 for 30 s, 3.98 for 60 s, 12.12 for 120 s (1.19 of it the weights; an RTX PRO
+# 6000, 2026-12-30), and nothing bounds an utterance's length (a sentence with no pause in one shot). A longer clip is
+# scored in equal windows of at most this and its outputs are their mean (windows()); the bake-off's clips, and every
+# utterance of the 45 minute video the measurement was made beside (6.8 s the longest), are one pass, as before.
+MAX_SAMPLES = 30 * RATE
 PLACES = 6   # the layer's rounding, the bake-off's
 THIRD_PARTY = Path(__file__).parent / "third_party" / "odyssey"
 
@@ -99,8 +105,16 @@ def clip_span(unit: dict) -> tuple[int, int]:
     return int(unit["start"] * RATE), int(unit["analysed_end"] * RATE)
 
 
+def windows(samples: int, most: int = MAX_SAMPLES) -> list[tuple[int, int]]:
+    """The passes [a, b) a clip of this many samples is scored in: itself, or the fewest equal windows of at most
+    `most`, end to end."""
+    n = max(1, -(-samples // most))
+    return [(k * samples // n, (k + 1) * samples // n) for k in range(n)]
+
+
 def run(model, config: dict, clips: list[np.ndarray], device) -> list[list[float] | None]:
-    """The raw float32 outputs per clip (labels() order), or None for a clip under MIN_SAMPLES."""
+    """The raw float32 outputs per clip (labels() order), or None for a clip under MIN_SAMPLES. A clip over MAX_SAMPLES:
+    the mean of its windows' outputs."""
     import torch
     mean, std = config["mean"], config["std"]
     out = []
@@ -110,7 +124,10 @@ def run(model, config: dict, clips: list[np.ndarray], device) -> list[list[float
                 out.append(None)
                 continue
             norm = (clip - mean) / (std + EPSILON)   # the card's normalisation, epsilon included
-            x = torch.tensor(norm, dtype=torch.float32).unsqueeze(0).to(device)
-            y = model(x, torch.ones(1, len(norm), device=device))[0].cpu().numpy()
+            passes = []
+            for a, b in windows(len(norm)):
+                x = torch.tensor(norm[a:b], dtype=torch.float32).unsqueeze(0).to(device)
+                passes.append(model(x, torch.ones(1, b - a, device=device))[0].cpu().numpy())
+            y = passes[0] if len(passes) == 1 else np.mean(passes, axis=0)
             out.append([float(v) for v in y])
     return out

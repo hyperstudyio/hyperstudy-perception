@@ -78,6 +78,15 @@ def sample(t: float, row: Mapping[str, float], aus: Sequence[str]) -> dict:
             "gaze": [value("gaze_yaw", 3), value("gaze_pitch", 3)]}
 
 
+def picked(table, columns: Sequence[str]):
+    """`table`'s `columns`, picked once: its .loc[label] is that row's values under their names. Not
+    table.loc[label, columns] a row at a time: where the columns share a block of the table (py-feat 2.1.6 keeps all its
+    float32 columns in one), pandas answers that by copying those columns of every row and handing back a view of one
+    row of the copy, so each row kept holds rows x columns values: 28.9 MB a row for the 42,558 faces of a 45 minute
+    video, 222 GB of RAM when the step was stopped (liquidswords2, 2026-12-31)."""
+    return table.loc[:, list(columns)]
+
+
 def side_file(tracks: Sequence[Sequence[tuple[float, Mapping[str, float]]]], aus: Sequence[str]) -> dict:
     """The side file for the faces layer's tracks, in the layer's order (track i is face:i): each track is its
     samples' (t, py-feat row)."""

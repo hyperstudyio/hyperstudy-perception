@@ -85,8 +85,16 @@ def load(device):
     return model, backbone.get_transform(INPUT_SIZE)
 
 
+# The most heads of a frame in one pass. Gaze-LLE repeats the frame's features for every head, so a pass's memory grows
+# with the heads in it: on CUDA 1.22 GB for 1 head, 1.99 for 64, 2.81 for 128, 7.69 for 512 (1.15 of it the weights;
+# an RTX PRO 6000, 2026-12-30), and how many heads a frame has is not known until its faces are. A crowd costs passes,
+# each with the frame encoded again, not memory. The same on every device, so the same frame is scored the same way.
+MOST_HEADS = 64
+
+
 class GazeModel:
-    """predict(frame BGR, [(face, head box [x1, y1, x2, y2] px)]) -> [(64x64 heatmap, in-frame score)], one forward."""
+    """predict(frame BGR, [(face, head box [x1, y1, x2, y2] px)]) -> [(64x64 heatmap, in-frame score)], MOST_HEADS a
+    pass."""
 
     def __init__(self, accelerator: str):
         self.device = device_for(accelerator)
@@ -99,8 +107,11 @@ class GazeModel:
         height, width = frame_bgr.shape[:2]
         image = self.transform(Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))).unsqueeze(0)
         boxes = [(x1 / width, y1 / height, x2 / width, y2 / height) for _, (x1, y1, x2, y2) in heads]
+        image, found = image.to(self.device), []
         with torch.no_grad():
-            out = self.model({"images": image.to(self.device), "bboxes": [boxes]})
-        heat = out["heatmap"][0].float().cpu().numpy()
-        inout = out["inout"][0].float().cpu().numpy()
-        return [(heat[k], float(inout[k])) for k in range(len(heads))]
+            for at in range(0, len(boxes), MOST_HEADS):
+                out = self.model({"images": image, "bboxes": [boxes[at:at + MOST_HEADS]]})
+                heat = out["heatmap"][0].float().cpu().numpy()
+                inout = out["inout"][0].float().cpu().numpy()
+                found.extend((heat[k], float(inout[k])) for k in range(len(heat)))
+        return found

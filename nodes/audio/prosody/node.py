@@ -63,6 +63,7 @@ with Node() as node:
     measure_s = round(time.time() - t0, 2)
 
     device = odyssey.device_for(node.accelerator)
+    node.keep_to_gpu_booking()
     spans = [odyssey.clip_span(u) for u in units]
     t0 = time.time()
     model, config = odyssey.load(device)
@@ -81,7 +82,8 @@ with Node() as node:
     rows = prosody_tracks.write(node.path("tracks", "prosody_tracks.parquet"), measured["tracks"], units)
     node.write_json("speakers", "prosody_speakers.json", prosody_layer.speakers_side(measured, SETTINGS, PARSELMOUTH, PRAAT))
     node.write_json("emotion", "prosody_emotion.json", prosody_layer.emotion_side(
-        units, spans, labels, raw_emotion, odyssey.MODEL_ID, config, odyssey.EPSILON, odyssey.MIN_SAMPLES, odyssey.RATE))
+        units, spans, labels, raw_emotion, odyssey.MODEL_ID, config, odyssey.EPSILON, odyssey.MIN_SAMPLES, odyssey.RATE,
+        odyssey.MAX_SAMPLES))
     timings = {"measure_s": measure_s, "emotion_load_s": load_s, "emotion_s": emotion_s}
     node.write_json("prosody", "prosody.json", prosody_layer.layer(
         units, measured, labels, raw_emotion, {"model": odyssey.MODEL_ID, "licence_mode": "needs-review"},

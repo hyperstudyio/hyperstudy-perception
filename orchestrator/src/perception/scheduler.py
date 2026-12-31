@@ -109,6 +109,26 @@ def card_for(gpu: str, need_gb: float, cards: list[Gpu], taken: list[tuple[str, 
     return True, min(fits, key=lambda f: (not f[1], f[0].memory_gb, f[0].index or 0))[0]
 
 
+def gpu_budget_gb(gpu: str, need_gb: float, card: Gpu | None) -> float | None:
+    """The GPU memory a node may plan to fill on the card card_for gave it: all of an exclusive node's card, a shared
+    node's booked memory (its runner's minimum, which is what the nodes beside it leave it). None for no GPU, and for
+    the machine's GPU taken as one (a Mac, cards not recorded), where the node reads what is free itself."""
+    if gpu == "none" or card is None or card.index is None:
+        return None
+    return card.memory_gb if gpu == "exclusive" else (need_gb or None)
+
+
+def over_booking(gpu: str, booked_gb: float, usage: dict) -> str | None:
+    """What to say of a node that shared a card and took more of it than it was booked (its runner's minimum_vram_gb,
+    which is what the nodes beside it were placed around), from the usage it reported (perception_node's _peak_gpu):
+    the figure its manifest needs. None when it kept to its booking, had the card alone, or reported nothing."""
+    held = max((usage.get(k) or 0.0) for k in ("gpu_held_gb", "peak_gpu_gb"))
+    if gpu != "shared" or not booked_gb or held <= booked_gb:
+        return None
+    return (f"held {held:g} GB of GPU memory, more than the {booked_gb:g} GB it was booked: "
+            "its manifest's minimum_vram_gb is too low for this input")
+
+
 class LeaseHeld(RuntimeError):
     pass
 
@@ -462,6 +482,9 @@ class Coordinator:
         request = {
             "protocol": 1, "run": run_id, "node": node.id, "uses": m.ref, "attempt": attempt, "partition": None,
             "accelerator": placement.runner.accelerator,
+            # the GPU memory it may plan to fill (GB; perception_node's gpu_budget): the whole card for a node that has
+            # it alone, what was booked for one that shares it (card_for); none where the card is not known
+            "gpu_budget_gb": gpu_budget_gb(m.resources.gpu, placement.runner.minimum_vram_gb, card),
             "inputs": placement.backend.stage_inputs(attempt_dir, inputs), "config": node.config,
             "out_dir": str(placement.backend.output_dir(attempt_dir)), "secrets": m.secrets,
             "producer": {"stage": m.stage or m.id, "stage_version": m.version, "models": [x.model_dump(exclude={"size_gb", "gated", "envs"}) for x in m.models_for(placement.runner)]},
@@ -554,6 +577,9 @@ class Coordinator:
                           lease_expires=NULL, error_code=NULL, error=NULL WHERE run_id=? AND node_id=?""",
                        (out_json, dumps(usage), cost, time.time(), run_id, node.id))
             db.execute("UPDATE runs SET spent_usd = spent_usd + ? WHERE id=?", (cost, run_id))
+        over = over_booking(node.manifest.resources.gpu, t["gpu_vram_gb"] or 0.0, usage)
+        if over:
+            self.store.event(run_id, node.id, "task.memory", over)
         self.store.event(run_id, node.id, "task.succeeded", f"{usage.get('seconds', '?')} s")
 
     def _publish(self, node: CompiledNode, out_dir: Path, response: dict) -> tuple[list[tuple[str, str]], dict[str, Artifact]]:

@@ -341,6 +341,104 @@ def test_terminal_failures_are_not_retried_and_cancel_descendants(tmp_path, rec,
                                                                         # attempt wrote was published
 
 
+def test_a_node_is_given_the_gpu_memory_it_may_plan_to_fill_and_sizes_its_batch_from_it(tmp_path):
+    """The whole card for a node that has it alone, its booked memory for one that shares it, none where the card is
+    not known; and how many items fit in it (perception_node.fit), within the node's own most and least."""
+    import json
+    from perception.backends.base import Gpu
+    from perception.scheduler import gpu_budget_gb
+    from perception_node import GB, GPU_HEADROOM, Node, fit
+    card = Gpu(0, "RTX 3090", 24.0)
+    assert gpu_budget_gb("exclusive", 8, card) == 24.0 and gpu_budget_gb("shared", 4, card) == 4
+    assert gpu_budget_gb("none", 0, card) is None and gpu_budget_gb("exclusive", 8, None) is None
+    assert gpu_budget_gb("exclusive", 8, Gpu(None, "", 64.0)) is None             # a Mac's: the node reads what is free
+    # the run that ran out: 32 frames of 1080p asked for 16.5 GB in one piece of a 24 GB card; 0.6 GB a frame fits 30
+    assert fit(20 * GB, 2 * GB, 0.6 * GB, most=32) == 30
+    assert fit(20 * GB, 2 * GB, 0.04 * GB, most=32) == 32                         # small frames: the setting, no more
+    assert fit(1 * GB, 2 * GB, 0.6 * GB, most=32) == 1 and fit(1 * GB, 2 * GB, 0.6 * GB, most=32, least=4) == 4
+    assert fit(None, 2 * GB, 0.6 * GB, most=32) == 32                             # no figure (a CPU)
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({"protocol": 1, "out_dir": str(tmp_path / "out"), "accelerator": "cpu", "gpu_budget_gb": 24.0}))
+    assert Node(["--request", str(request)]).gpu_budget() == 24.0 * GB * GPU_HEADROOM
+    request.write_text(json.dumps({"protocol": 1, "out_dir": str(tmp_path / "out"), "accelerator": "cpu"}))
+    assert Node(["--request", str(request)]).gpu_budget() is None
+
+
+def test_a_node_that_held_more_of_a_shared_card_than_it_was_booked_is_said():
+    """The nodes beside it were placed around its booking, so a node that took more is named with both figures; one
+    that kept to it, had the card alone, or reported nothing is not."""
+    from perception.scheduler import over_booking
+    said = over_booking("shared", 4.0, {"gpu_held_gb": 5.2, "peak_gpu_gb": 4.7})
+    assert said and "5.2 GB" in said and "4 GB" in said and "minimum_vram_gb" in said
+    assert "4.7 GB" in over_booking("shared", 4.0, {"peak_gpu_gb": 4.7})          # the driver did not list the process
+    assert over_booking("shared", 4.0, {"gpu_held_gb": 3.9, "peak_gpu_gb": 3.1}) is None
+    assert over_booking("exclusive", 8.0, {"gpu_held_gb": 40.0}) is None          # the card was its own to fill
+    assert over_booking("shared", 4.0, {}) is None and over_booking("shared", 0.0, {"gpu_held_gb": 3.0}) is None
+
+
+def test_a_node_on_cuda_reports_what_its_process_held_of_the_gpu(tmp_path, monkeypatch):
+    """From the driver's own count for the process (every library's memory and the CUDA context), with what it was
+    given; nothing where the driver does not list the process, and nothing off CUDA."""
+    import json
+    import subprocess
+    import perception_node
+    listing = "4242, 5300\n77, 912\n4242, 1024\n"
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=listing))
+    assert perception_node._gpu_held_gb(4242) == round((5300 + 1024) / 1024, 2) and perception_node._gpu_held_gb(5) is None
+    request = tmp_path / "request.json"
+    monkeypatch.setattr(perception_node.os, "getpid", lambda: 77)
+    for accelerator, want in (("cuda", {"gpu_held_gb": 0.89, "gpu_budget_gb": 4.0}), ("cpu", {})):
+        request.write_text(json.dumps({"protocol": 1, "out_dir": str(tmp_path / "out"), "accelerator": accelerator, "gpu_budget_gb": 4.0}))
+        with perception_node.Node(["--request", str(request)]):
+            pass
+        usage = json.loads((tmp_path / "response.json").read_text())["usage"]
+        assert {k: v for k, v in usage.items() if k.startswith(("gpu_", "peak_gpu"))} == want
+
+    def gone(*a, **k):
+        raise FileNotFoundError("nvidia-smi")
+    monkeypatch.setattr(subprocess, "run", gone)
+    assert perception_node._gpu_held_gb(77) is None
+
+
+def test_a_node_that_shares_a_card_is_held_to_what_it_was_booked(tmp_path, monkeypatch):
+    """PyTorch is told the booking, less what the process holds outside it, so it gives back what it kept before it
+    takes a neighbour's room; a node that still runs out is told its booking was the limit. Nothing is held off CUDA
+    or without a booking."""
+    import json
+    import sys
+    import types
+    import pytest
+    import perception_node
+    from perception_node import CUDA_OVERHEAD_GB, GB, Node
+    told = []
+    cuda = types.SimpleNamespace(mem_get_info=lambda: (40 * GB, 48 * GB), set_per_process_memory_fraction=told.append,
+                                 is_initialized=lambda: False)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(perception_node, "_gpu_held_gb", lambda pid: None)
+    request = tmp_path / "request.json"
+
+    def node(accelerator, booked):
+        request.write_text(json.dumps({"protocol": 1, "out_dir": str(tmp_path / "out"), "accelerator": accelerator,
+                                       **({"gpu_budget_gb": booked} if booked else {})}))
+        return Node(["--request", str(request)])
+    assert node("cuda", 4.0).keep_to_gpu_booking() == (4.0 - CUDA_OVERHEAD_GB) * GB and told == [(4.0 - CUDA_OVERHEAD_GB) / 48]
+    assert node("cuda", 95.6).keep_to_gpu_booking() == 48 * GB and told[-1] == 1.0     # a card of its own: all of it
+    assert node("cuda", None).keep_to_gpu_booking() is None and node("mps", 4.0).keep_to_gpu_booking() is None and len(told) == 2
+
+    class OutOfMemoryError(RuntimeError):
+        pass
+    with pytest.raises(SystemExit):
+        with node("cuda", 4.0) as n:
+            n.keep_to_gpu_booking()
+            raise OutOfMemoryError("CUDA out of memory. Tried to allocate 1.00 GiB.")
+    error = json.loads((tmp_path / "response.json").read_text())["error"]
+    assert error["code"] == "resources" and "4 GB of GPU memory the step is booked" in error["message"] and "minimum_vram_gb" in error["message"]
+    with pytest.raises(SystemExit):
+        with node("cuda", 4.0):                                                         # not held to it: as before
+            raise OutOfMemoryError("CUDA out of memory.")
+    assert "booked" not in json.loads((tmp_path / "response.json").read_text())["error"]["message"]
+
+
 def test_running_out_of_memory_fails_once_and_names_the_setting_to_change(tmp_path, rec):
     coord = coordinator(tmp_path)
     run_id, status = run(coord, graph_doc(tmp_path, [work("a", record_dir=rec, fail="oom", fail_until=9)], retries=2))

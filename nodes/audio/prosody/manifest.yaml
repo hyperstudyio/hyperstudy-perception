@@ -1,5 +1,5 @@
 id: audio.prosody
-version: 1.0.0
+version: 1.1.0
 stage: prosody
 title: Prosody
 description: How each utterance is said, measured (pitch per speaker, rates, pauses, final movement, voice quality, word prominence; Parselmouth/Praat) and its speech emotion (arousal, dominance, valence; the Odyssey 2024 baseline), with a 20 Hz pitch contour
@@ -15,8 +15,11 @@ runners:
   # Praat on the CPU, Odyssey (WavLM-large, float32) on the Apple GPU: 1.3 s, and 4.5 s to load and 5.7 s to run, for the
   # 119 s OOO clip on an M5 Max; Odyssey's outputs are the bake-off's exactly (its CPU path is within 5e-6 of them)
   - {kind: native, env: envs/prosody, entry: node.py, accelerator: mps, platforms: [darwin/arm64]}
-  # PyPI's torch 2.14 wheels for Linux are built for CUDA 13 (an NVIDIA driver >= 580). Not yet run on a GPU
-  - {kind: native, env: envs/prosody, entry: node.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 3}
+  # PyPI's torch 2.14 wheels for Linux are built for CUDA 13 (an NVIDIA driver >= 580). 4 GB: a pass is at most 30 s
+  # (odyssey.MAX_SAMPLES), for which PyTorch had 1.93 GB in use and 2.25 reserved, whatever the clip's length (to an
+  # hour), and the process holds 0.7 GB outside PyTorch; over a 45 minute video, 6.8 s its longest utterance, it held
+  # 2.40 GB (an RTX PRO 6000, 2026-12-30)
+  - {kind: native, env: envs/prosody, entry: node.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 4}
   - {kind: native, env: envs/prosody, entry: node.py, accelerator: cpu}
 resources: {cpu_cores: 2, memory_gb: 4, gpu: shared}
 # fetches the weights ahead of a run (perception setup)

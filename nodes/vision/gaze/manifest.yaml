@@ -1,5 +1,5 @@
 id: vision.gaze
-version: 1.2.0
+version: 1.3.0
 stage: gaze
 title: Gaze targets
 description: Where each tracked face looks (Gaze-LLE ViT-L/14 heatmaps and in-frame scores), its target face or object or out of frame, and looks_at, mutual gaze and joint attention events
@@ -17,7 +17,7 @@ config:
 runners:
   - {kind: native, env: envs/gaze, entry: node.py, accelerator: mps, platforms: [darwin/arm64]}
   # PyPI's torch 2.14 wheels for Linux are built for CUDA 13 (envs/gaze): an NVIDIA driver >= 580
-  - {kind: native, env: envs/gaze, entry: node.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 4}
+  - {kind: native, env: envs/gaze, entry: node.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 4}   # 3.83 GB held over a 45 minute video; a pass is at most models.MOST_HEADS heads, 1.99 GB in use
   - {kind: native, env: envs/gaze, entry: node.py, accelerator: cpu}
 resources: {cpu_cores: 4, memory_gb: 4, gpu: shared}   # 2.8 GB peak RSS on the CPU (OOO)
 # fetches the weights ahead of a run (perception setup)

@@ -234,14 +234,17 @@ def test_the_imported_run_keeps_the_cap_it_was_given(tmp_path, runpod, capsys):
 
 
 def test_a_pods_gpus_have_the_memory_the_graphs_steps_need():
-    """Only GPUs with at least the largest minimum_vram_gb of the graph's CUDA runners, up to $0.70/h: the sounds step
-    needs 23 GB for its longest piece (measured on an RTX 3090, 2026-10-31), so the 20 GB cards and the L4 are not
-    offered for the full graph; reserved at the dearest of those left."""
+    """Only GPUs with at least the largest minimum_vram_gb of the graph's CUDA runners, up to $0.70/h, and none under
+    24 GB (a whole run puts every GPU step on the one card: the 20 GB cards and the L4 are not offered);
+    reserved at the dearest of those left."""
     from perception.backends.cloud import RunPodBackend
     assert set(RunPodBackend.gpus) == set(RunPodBackend.gpu_vram_gb)
     gpus = pod_run.gpus_for(23)
     assert gpus and all(RunPodBackend.gpu_vram_gb[g] >= 23 and usd <= 0.70 for g, usd in gpus.items())
-    assert not {"NVIDIA RTX A4500", "NVIDIA RTX 4000 Ada Generation", "NVIDIA L4"} & set(gpus)
+    assert not {"NVIDIA RTX A4500", "NVIDIA RTX 4000 Ada Generation", "NVIDIA L4"} & set(pod_run.GPUS)
+    assert set(pod_run.GPUS) == {"NVIDIA RTX A5000", "NVIDIA GeForce RTX 3090", "NVIDIA RTX PRO 4000 Blackwell", "NVIDIA A40",
+                                 "NVIDIA RTX A6000"} and pod_run.gpus_for(46) == {"NVIDIA RTX A6000": 0.69}
+    assert set(pod_run.gpus_for(40)) == {"NVIDIA A40", "NVIDIA RTX A6000"}
     assert set(pod_run.gpus_for(0)) == set(pod_run.GPUS) and pod_run.hourly_usd(gpus) == max(gpus.values())
     assert pod_run.gpus_for(500) == {}
 
@@ -249,8 +252,8 @@ def test_a_pods_gpus_have_the_memory_the_graphs_steps_need():
 def test_the_full_graph_needs_what_its_sounds_step_does():
     from perception.manifests import Registry
     reg = Registry.load(Path(pod_run.__file__).resolve().parents[3] / "nodes")
-    sounds = reg.get("audio.sounds@1.1.0")
-    assert max(r.minimum_vram_gb for r in sounds.runners if r.accelerator == "cuda") == 23
+    sounds = reg.get("audio.sounds@1.2.0")
+    assert max(r.minimum_vram_gb for r in sounds.runners if r.accelerator == "cuda") == 12
 
 
 

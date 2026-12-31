@@ -34,7 +34,49 @@ PROTOCOL = 1
 # resources: the node ran out of memory (GPU or RAM). Terminal like the others: the same input on the same device would
 # run out again, so the fix is a smaller memory setting in the graph's config, or another device.
 ERROR_CODES = ("transient", "input", "schema", "privacy", "licence", "resources", "internal")
-MEMORY_SETTINGS = ("batch_size",)   # config keys that trade memory for speed, named in the message
+MEMORY_SETTINGS = ("batch_size", "piece_seconds")   # config keys that trade memory for speed, named in the message
+
+
+# The share of a GPU's memory budget a node plans to fill: the rest is for what its cost formula leaves out (the
+# allocator's own blocks, a library's work buffers) and for the formula being a little off.
+GPU_HEADROOM = 0.85
+GB = 2**30
+# What a process holds of a CUDA card outside PyTorch's allocator: the CUDA context and cuDNN's and cuBLAS's own buffers
+# (0.64 to 0.68 GB for each of five nodes over a 45 minute video, an RTX PRO 6000, 2026-12-30)
+CUDA_OVERHEAD_GB = 0.7
+
+
+def fit(budget: float | None, fixed: float, each: float, most: int, least: int = 1) -> int:
+    """How many items (frames of a batch, faces of a pass) fit in `budget` bytes of GPU memory, for a node whose
+    forward pass costs `fixed` bytes (weights, what does not grow) and `each` bytes an item: at most `most` (the
+    node's setting, which is as fast as it gets), at least `least` (which it then tries, and says so if that runs out).
+    No budget (a CPU, a device that does not say): `most`."""
+    if budget is None or each <= 0:
+        return most
+    return max(least, min(most, int((budget - fixed) // each)))
+
+
+def _metal_working_set() -> int:
+    """Bytes Metal recommends a process keeps to on this Mac, from the library the node's environment has."""
+    try:
+        import torch
+        return int(torch.mps.recommended_max_memory())
+    except ImportError:
+        import mlx.core as mx
+        return int(mx.device_info()["max_recommended_working_set_size"])
+
+
+def _gpu_held_gb(pid: int) -> float | None:
+    """GB of GPU memory the NVIDIA driver counts for process `pid` now, over every card; None when nvidia-smi is not
+    here, does not answer, or does not list the process."""
+    import subprocess
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10, check=True).stdout
+        mib = [float(used) for line in out.splitlines() for p, _, used in [line.partition(",")] if p.strip() == str(pid)]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return round(sum(mib) / 1024, 2) if mib else None
 
 
 def out_of_memory(exc: BaseException) -> bool:
@@ -67,6 +109,7 @@ class Node:
         self._outputs: dict[str, dict] = {}
         self._models: list[dict] = []
         self._usage: dict = {}
+        self._gpu_limit: float | None = None
         self._t0 = time.time()
 
     # --- inputs ---------------------------------------------------------------------------------------------
@@ -103,8 +146,10 @@ class Node:
         p.write_text(json.dumps(doc, separators=(",", ":")))
         return p
 
-    def producer(self, timings: dict | None = None, device: str | None = None) -> dict:
-        """The bundle layer `producer` block: stage and models from the manifest, and the device.
+    def producer(self, timings: dict | None = None, device: str | None = None, sizing: dict | None = None) -> dict:
+        """The bundle layer `producer` block: stage and models from the manifest, and the device. `sizing` is what the
+        node chose from the device's memory where the choice changes the data (a batch size, how many items a pass): kept in
+        the layer, and in the response's usage, so a result says how it was computed.
 
         Deliberately without the run time or timings: a stored layer must be the same bytes whenever the same inputs
         produce the same data, or every downstream node would miss the cache after an upstream rerun. Timings go to
@@ -112,16 +157,78 @@ class Node:
         if timings:
             self._usage.setdefault("timings", {}).update(timings)
         base = self.request.get("producer", {})
+        if sizing:
+            self._usage.setdefault("sizing", {}).update(sizing)
         return {**base, "models": self._models or base.get("models", []), "config": self.config,
-                "device": device, "run_at": None, "timings": {}}
+                "device": device, **({"sizing": sizing} if sizing else {}), "run_at": None, "timings": {}}
 
     def model(self, id: str, licence_mode: str, source: str | None = None, revision: str | None = None, licence: str | None = None):
         """Record a model this run used (the coordinator checks it against the manifest's licence mode)."""
         self._models.append({"id": id, "source": source, "revision": revision, "licence": licence, "licence_mode": licence_mode})
 
+    def gpu_budget(self) -> float | None:
+        """Bytes of GPU memory this process may plan to hold in all (its weights included), or None where there is no
+        figure (a CPU). The smaller of what the scheduler gave it (the request's gpu_budget_gb: the whole card for a
+        node that has it alone, its runner's minimum_vram_gb for one that shares it) and what the device can give it
+        now (CUDA: what is free and what this process already holds; Apple silicon: the working set Metal recommends,
+        read through PyTorch or MLX, whichever the node has), less GPU_HEADROOM. A node sizes its batch from
+        it (fit) and reports what it chose (usage)."""
+        known = []
+        given = self.request.get("gpu_budget_gb")
+        if given:
+            known.append(float(given) * GB)
+        try:
+            if self.accelerator == "cuda":
+                import torch
+                known.append(float(torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved()))
+            elif self.accelerator == "mps":
+                known.append(float(_metal_working_set()))
+        except Exception:   # no such library in this node's environment, or a device that does not answer: what was given
+            pass
+        return min(known) * GPU_HEADROOM if known else None
+
+    def keep_to_gpu_booking(self) -> float | None:
+        """Hold this process's PyTorch to the GPU memory the scheduler booked for it on a card it shares (the request's
+        gpu_budget_gb, less CUDA_OVERHEAD_GB), and return that limit in bytes; None where there is nothing to hold it
+        to (no booking, not CUDA). The nodes beside it were placed around its booking, and PyTorch keeps what it
+        frees for itself: without a limit Gaze held 8.65 GB of a card with 2.5 GB in use (run 7dadb6). With one,
+        PyTorch gives back what it kept before it takes more, and a node that needs more than it booked runs out
+        itself, saying so, and takes nothing from a neighbour. A node with a card to itself is booked all of it."""
+        given = self.request.get("gpu_budget_gb")
+        if self.accelerator != "cuda" or not given:
+            return None
+        import torch
+        total = torch.cuda.mem_get_info()[1]
+        limit = min(float(total), max(0.0, float(given) - CUDA_OVERHEAD_GB) * GB)
+        torch.cuda.set_per_process_memory_fraction(limit / total)
+        self._gpu_limit = limit
+        return limit
+
     def usage(self, **values):
         """Billable or measured usage: seconds, tokens_in, tokens_out, usd, device..."""
         self._usage.update(values)
+
+    def _peak_gpu(self):
+        """What this process took of the GPU, into usage, for every node on CUDA, failed or not: what a node's booking
+        (its runner's minimum_vram_gb) and its cost formula are checked against (the scheduler says so when a node
+        held more than it was booked). gpu_held_gb: what the driver counts for this process as it ends (nvidia-smi),
+        which is everything, whichever library took it (PyTorch's blocks, ONNX Runtime's arena, the CUDA context);
+        absent where the driver does not show this process (a container with its own process ids). For PyTorch also
+        peak_gpu_gb, the most its allocator reserved, and peak_gpu_allocated_gb, the most its tensors filled."""
+        if self.accelerator != "cuda":
+            return
+        torch = sys.modules.get("torch")
+        try:
+            if torch is not None and torch.cuda.is_initialized():
+                self._usage["peak_gpu_gb"] = round(torch.cuda.max_memory_reserved() / GB, 2)
+                self._usage["peak_gpu_allocated_gb"] = round(torch.cuda.max_memory_allocated() / GB, 2)
+        except Exception:
+            pass
+        held = _gpu_held_gb(os.getpid())
+        if held is not None:
+            self._usage["gpu_held_gb"] = held
+        if self.request.get("gpu_budget_gb"):
+            self._usage["gpu_budget_gb"] = self.request["gpu_budget_gb"]
 
     # --- lifecycle -------------------------------------------------------------------------------------------
 
@@ -138,10 +245,15 @@ class Node:
             elif out_of_memory(exc):
                 knobs = [f"{k} (now {self.config[k]})" for k in MEMORY_SETTINGS if k in self.config]
                 hint = f"lower {' or '.join(knobs)} in the graph's config for this node" if knobs else "run it on a device with more memory"
+                if self._gpu_limit is not None and self.request.get("gpu_budget_gb"):
+                    # held to its booking on a shared card: the card may have had room, the booking did not
+                    hint = (f"this input needs more than the {self.request['gpu_budget_gb']:g} GB of GPU memory the step is "
+                            f"booked on a card it shares (its manifest's minimum_vram_gb): raise that, or {hint}")
                 error = {"code": "resources", "message": f"out of memory on {self.accelerator}: {exc}. To fix: {hint}.",
                          "traceback": traceback.format_exc()}
             else:
                 error = {"code": "internal", "message": f"{exc_type.__name__}: {exc}", "traceback": traceback.format_exc()}
+        self._peak_gpu()
         response = {
             "protocol": PROTOCOL, "ok": error is None, "outputs": self._outputs if error is None else {},
             "models": self._models, "usage": {"seconds": round(time.time() - self._t0, 3), **self._usage},

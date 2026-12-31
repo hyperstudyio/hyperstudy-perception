@@ -68,6 +68,7 @@ with Node() as node:
         raise NodeError("input", str(e)) from None
 
     t0 = time.time()
+    node.keep_to_gpu_booking()
     model = GazeModel(node.accelerator)
     load_s = round(time.time() - t0, 1)
     node.model(GAZELLE_ID, licence_mode="needs-review", source=WEIGHTS["gazelle"]["url"], revision=WEIGHTS["gazelle"]["sha256"],

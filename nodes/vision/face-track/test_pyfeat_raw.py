@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import face_detail
@@ -118,15 +119,15 @@ def test_an_untracked_face_keeps_everything_a_tracked_face_has():
     assert columns["embedding"] == face_detail.EMBEDDING and columns["mesh"][:2 * 478] == face_detail.MESH
 
 
-class Frame:
-    """py-feat's output as tracking reads it: iterrows() over (label, row)."""
+class Frame(pd.DataFrame):
+    """py-feat's output as tracking reads it: a table of numbers with a text column, a row per face under its label."""
+    emotion_columns = face_detail.EMOTIONS
 
     def __init__(self, rows):
-        self.rows = rows
-        self.emotion_columns = face_detail.EMOTIONS
+        super().__init__(pd.DataFrame.from_dict(rows, orient="index").assign(input="film.mp4"))
 
     def iterrows(self):
-        return iter(self.rows.items())
+        raise AssertionError("every row and column as Python objects: tracking.read")
 
 
 def row(frame, x, w, h, score):

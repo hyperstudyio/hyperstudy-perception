@@ -55,6 +55,7 @@ with Node() as node:
         raise NodeError("input", str(e)) from None
 
     t0 = time.time()
+    node.keep_to_gpu_booking()
     model = ASDModel(node.accelerator)
     load_s = round(time.time() - t0, 1)
     node.model(LRASD_ID, licence_mode="needs-review", source=WEIGHTS["lrasd"]["url"], revision=WEIGHTS["lrasd"]["sha256"],

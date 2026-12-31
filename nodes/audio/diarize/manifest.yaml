@@ -14,8 +14,9 @@ runners:
   # torch on the Apple GPU: 6 s for the 119 s OOO clip on an M5 Max (47-53 s on the CPU), the same turns (diarizer.py)
   - {kind: native, env: envs/audio, entry: node.py, accelerator: mps, platforms: [darwin/arm64]}
   # PyPI's torch 2.8.0 for Linux, built for CUDA 12.8 (runtime and cuDNN come as wheels; the machine needs the NVIDIA
-  # driver). Not yet run on a GPU
-  - {kind: native, env: envs/audio, entry: node.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 2}
+  # driver). 4 GB: over a 45 minute soundtrack its process held 2.96 GB (PyTorch reserved 2.31 of it, 1.59 in use; an
+  # RTX PRO 6000, 2026-12-30)
+  - {kind: native, env: envs/audio, entry: node.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 4}
   - {kind: native, env: envs/audio, entry: node.py, accelerator: cpu}
 resources: {cpu_cores: 2, memory_gb: 4, gpu: shared}
 # the pipeline is gated on Hugging Face: the token of an account that accepted its conditions, for its prepare alone,

@@ -65,8 +65,8 @@ def speakers_side(measured: dict, settings: dict, parselmouth: str, praat: str) 
 
 
 def emotion_side(units: list[dict], spans: list[tuple[int, int]], labels: list[str], raw_emotion: list, model: str,
-                 config: dict, epsilon: float, min_samples: int, rate: int) -> dict:
-    return {"model": model, "outputs": labels, "rate": rate, "min_samples": min_samples,
+                 config: dict, epsilon: float, min_samples: int, rate: int, max_samples: int) -> dict:
+    return {"model": model, "outputs": labels, "rate": rate, "min_samples": min_samples, "max_samples": max_samples,
             "input": "the utterance's own audio, samples [a, b) from its start to its analysed end, as int16 / 32768",
             "input_norm": {"mean": config["mean"], "std": config["std"], "epsilon": epsilon},
             "utterances": [{"utt": u["id"], "samples": [a, b], "values": e}

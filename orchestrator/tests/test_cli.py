@@ -372,7 +372,7 @@ def test_setup_syncs_a_native_nodes_environment_from_its_lock_then_runs_its_prep
     uv = tmp_path / "uv"
     uv.write_text(f'#!/bin/sh\necho "$*" >> {calls}\n[ -e {tmp_path}/sync-fails ] && [ "$1" = sync ] && {{ echo "lock out of date" >&2; exit 2; }}\nexit 0\n')
     uv.chmod(0o755)
-    m = Registry.load(Path(__file__).resolve().parents[2] / "nodes").get("vision.face-track@1.4.0")
+    m = Registry.load(Path(__file__).resolve().parents[2] / "nodes").get("vision.face-track@1.5.0")
     runner = next(r for r in m.runners if r.kind == "native")
     steps = setup.setup_node(m, runner, uv=str(uv))
     assert [(s.what, s.ok) for s in steps] == [("environment", True), ("models", True)]
@@ -413,5 +413,5 @@ def test_models_list_gives_each_node_its_title_service_keys_and_choices_with_pri
     model = next(s for s in captions["settings"] if s["key"] == "model")
     assert model["value"] == "claude-haiku-5-5" and model["choices"] == ["claude-haiku-5-5", "claude-opus-5-5"]
     assert set(model["prices"]) == set(model["choices"]) and model["per"]
-    asr = next(n for n in out["nodes"] if n["node"] == "audio.asr@1.1.0")
+    asr = next(n for n in out["nodes"] if n["node"] == "audio.asr@1.2.0")
     assert asr["service"] is None and asr["secrets"] == []
