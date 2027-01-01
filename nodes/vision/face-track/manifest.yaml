@@ -24,7 +24,9 @@ config:
 runners:
   - {kind: native, env: envs/faces, entry: node.py, accelerator: mps, platforms: [darwin/arm64]}
   # The faces lock resolves PyPI's CUDA 13 torch wheels on Linux (needs an NVIDIA driver >= 580).
-  - {kind: native, env: envs/faces, entry: node.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 8}
+  # 16: the default batch of 1080p frames needs 10.7 GB (sizing.py), 12.6 with the headroom a node plans within, and
+  # a card is asked for before a video is sent to it. A 4K video needs a 24 GB card.
+  - {kind: native, env: envs/faces, entry: node.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 16}
   - {kind: native, env: envs/faces, entry: node.py, accelerator: cpu}
   # TODO: [PERCEPTION-GRAPH] Phase 1 step 7 - CUDA image for linux/amd64 (pinned digest), validated against MPS output
   # Plan: docs/plans/GRAPH_MVP_PLAN.md#phase-1--local-mvp
