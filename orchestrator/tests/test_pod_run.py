@@ -232,6 +232,10 @@ def test_a_run_that_failed_on_its_pod_is_carried_on_on_a_new_one(tmp_path, runpo
     first = of(out, "run.created")[0]["run"]
     assert code == 1 and of(out, "run.finished")[-1]["status"] == "failed" and of(out, "fetched") and not runpod.pods
     (tmp_path / "mended").write_text("")
+    # without a cap of its own it has what the first run had left, which a pod's reservation must fit in
+    code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--dry-run")
+    [plan] = of(out, "remote_plan")
+    assert plan["pod"]["run_max_cost_usd"] < 5
     code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--max-cost-usd", "5")
     assert code == 0, [(o.get("node"), o.get("kind"), o.get("message"), o.get("problems")) for o in out if o["type"] in ("event", "error")]
     run = of(out, "run.created")[0]["run"]
@@ -243,10 +247,9 @@ def test_a_run_that_failed_on_its_pod_is_carried_on_on_a_new_one(tmp_path, runpo
     [status] = of(out, "status")
     assert status["status"] == "succeeded" and status["max_cost_usd"] == 5
     assert {t["node"]: t["state"] for t in status["tasks"]} == dict.fromkeys("abc", "succeeded")
-    # without a cap of its own it has what the first run had left, which a pod's reservation must fit in
+    # carried on once: asked again, no second pod is planned or made for it
     code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--dry-run")
-    [plan] = of(out, "remote_plan")
-    assert plan["pod"]["run_max_cost_usd"] < 5
+    assert code == 1 and f"was carried on as run {run}" in str(of(out, "error")[0]["problems"]) and not runpod.pods, out
 
 
 def test_a_step_given_as_done_decides_nothing_of_the_new_pod(tmp_path, runpod, monkeypatch):
