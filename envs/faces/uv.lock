@@ -721,7 +721,7 @@ requires-dist = [
     { name = "av", specifier = "==16.1.0" },
     { name = "perception-node", editable = "../../sdk" },
     { name = "pillow" },
-    { name = "py-feat", specifier = "==2.1.6" },
+    { name = "py-feat", specifier = "==2.1.7" },
     { name = "pyarrow", specifier = "==26.0.0" },
     { name = "scikit-learn" },
 ]
@@ -780,7 +780,7 @@ wheels = [
 
 [[package]]
 name = "py-feat"
-version = "2.1.6"
+version = "2.1.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "celluloid" },
@@ -807,9 +807,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "xgboost" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/38/ddf845ac59b80053520ca7c9178e4b1a1b2a2b38d101e54c8d68be99dd98/py_feat-2.1.6.tar.gz", hash = "sha256:3411c28ec94ead87711aaf46a139f2bed22249f2a3c656ecb67ff796de4ccf55", size = 10676140, upload-time = "2026-12-31T15:49:37.499Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/64/c9/7c889afee97a300352bd08ef1005c8017805c0f162e5c72f45ccdff4275a/py_feat-2.1.7.tar.gz", hash = "sha256:a8324a65d37be60324143707756b1927e0a61ddab7457a6c78252d91edc965c8", size = 10550318, upload-time = "2027-01-01T00:06:56.52Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/26/e5/a9a1c4c40fce5ac607492c1afad3a69784a78197c203c1465f6edddc072a/py_feat-2.1.6-py2.py3-none-any.whl", hash = "sha256:3c9422e6b8890cd0c66fe33d26cda8c0ccb630471cc7099b3545f674a0dfcdde", size = 10645744, upload-time = "2026-12-31T15:49:35.231Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/ae/2472e02ec4736b5c4d46facb508355de536b91977a625e857b002a453e8d/py_feat-2.1.7-py2.py3-none-any.whl", hash = "sha256:0e44b7001bf280fdfe2b872f51341ce98c0db6ce35eb08d9327966a238842346", size = 10518334, upload-time = "2027-01-01T00:06:54.836Z" },
 ]
 
 [[package]]

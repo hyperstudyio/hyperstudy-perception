@@ -57,16 +57,15 @@ with Node() as node:
 
     t0 = time.time()
     node.keep_to_gpu_booking()   # the card it was given, and no more: a booking smaller than the card holds too
-    # the batch, and the faces a pass, from the GPU memory this run was given (sizing.py): the setting where the frames
-    # fit, fewer where they do not; a batch's faces go through py-feat's models that many at a time
-    budget = node.gpu_budget()
+    # the batch, and the faces a pass, from the frame's size and the kind of device alone (sizing.py: the same on every
+    # machine a result is cached for); a device with less memory than they need is told so, not given other sizes
     size = media["width"], media["height"]
-    batch = sizing.frames_that_fit(budget, device, *size, c["batch_size"])
-    faces_a_pass = sizing.faces_that_fit(budget, device)
-    need = sizing.needs_gb(device, *size)
+    batch, faces_a_pass = sizing.frames(device, *size, c["batch_size"]), sizing.faces(device)
+    budget, need = node.gpu_budget(), sizing.needs_gb(device, *size, batch, faces_a_pass)
     if budget is not None and need is not None and need * GB > budget:
-        raise NodeError("resources", f"a {size[0]}x{size[1]} frame needs about {need:.1f} GB of GPU memory "
-                                     f"and this run has {budget / GB:.1f} GB to fill: run it on a device with more memory")
+        raise NodeError("resources", f"{batch} frames of {size[0]}x{size[1]} in a batch need about {need:.1f} GB of GPU "
+                                     f"memory and this run has {budget / GB:.1f} GB to fill: lower batch_size (now "
+                                     f"{c['batch_size']}), or run it on a device with more memory")
     detector = Detectorv2(device=device, face_batch_size=faces_a_pass)
     sizes = sizing.record(batch, faces_a_pass)
     fex = detector.detect(str(video), data_type="video", skip_frames=max(1, round(fps / c["fps"])), batch_size=batch,

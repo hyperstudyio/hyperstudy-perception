@@ -1,10 +1,17 @@
 """PE-A-Frame's codec runs over sections of a piece and gives one pass's frames: a convolution sees only nearby samples."""
+import importlib.util
 import sys
 import types
+from pathlib import Path
 
 import numpy as np
 
-from models import CODEC_CONTEXT, CODEC_HOP, CODEC_SECTION, codec_in_sections, sections
+# this node's models.py under its own name: another node's tests import a `models` of their own in the same session
+_spec = importlib.util.spec_from_file_location("sounds_models", Path(__file__).with_name("models.py"))
+models = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(models)
+CODEC_CONTEXT, CODEC_HOP, CODEC_SECTION = models.CODEC_CONTEXT, models.CODEC_HOP, models.CODEC_SECTION
+codec_in_sections, sections = models.codec_in_sections, models.sections
 
 
 def test_sections_tile_the_frames_with_context_inside_the_recording():

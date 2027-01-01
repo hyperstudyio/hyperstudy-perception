@@ -12,9 +12,10 @@ outputs: {faces: bundle.faces@0.1, detail: bundle.faces_detail@0.1, mesh: bundle
 config:
   fps: {type: number, exclusiveMinimum: 0, maximum: 30, default: 8, description: "frames sampled per second"}
   cluster_threshold: {type: number, minimum: 0, maximum: 2, default: 0.65}
-  # The most frames the detector takes at once. Fewer where the GPU's memory does not hold that many frames of the
-  # video's size (sizing.py: 10.6 GB for 32 frames of 1080p on CUDA, 41 GB of 4K); the layer's producer.sizing records
-  # the batch used, as py-feat's values differ a little between batch sizes. More than 8 is no faster. A batch's faces
+  # The most frames the detector takes at once. Fewer where the least device of its kind (a 24 GB card, a 16 GB Mac)
+  # does not hold that many frames of the video's size (sizing.py: 10.6 GB for 32 frames of 1080p on CUDA, 41 GB of
+  # 4K), the same on every machine, as py-feat's values differ a little between batch sizes; the layer's
+  # producer.sizing records the batch used. More than 8 is no faster. A batch's faces
   # go through py-feat's models in passes (sizing.py; its face_batch_size), so a crowd costs time, not memory.
   batch_size: {type: integer, minimum: 1, default: 32}
   # Frame-decoding processes beside the detector (py-feat's DataLoader workers); null is automatic: 4 where workers
@@ -33,6 +34,6 @@ prepare: prepare.py
 models:
   # py-feat fetches its weights from hf://py-feat/* on first use, through its own fallback logic: `plan` cannot check
   # them repository by repository, so no hf:// source is declared here for the cache check.
-  - {id: "py-feat Detectorv2 (RetinaFace + multitask)", source: "py-feat==2.1.6 (weights from hf://py-feat)",
+  - {id: "py-feat Detectorv2 (RetinaFace + multitask)", source: "py-feat==2.1.7 (weights from hf://py-feat)",
      licence: "py-feat code MIT; v2 weights non-commercial", licence_mode: academic-only}
-  - {id: "ArcFace (InsightFace, via py-feat)", source: "py-feat==2.1.6", licence: research-only weights, licence_mode: academic-only}
+  - {id: "ArcFace (InsightFace, via py-feat)", source: "py-feat==2.1.7", licence: research-only weights, licence_mode: academic-only}

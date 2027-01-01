@@ -1,11 +1,16 @@
 """A frame's heads go through Gaze-LLE a bounded number at a time, so a crowd costs passes and not memory."""
+import importlib.util
 import sys
 import types
+from pathlib import Path
 
 import numpy as np
 
-import models
-from models import MOST_HEADS, GazeModel
+# this node's models.py under its own name: another node's tests import a `models` of their own in the same session
+_spec = importlib.util.spec_from_file_location("gaze_models", Path(__file__).with_name("models.py"))
+models = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(models)
+MOST_HEADS, GazeModel = models.MOST_HEADS, models.GazeModel
 
 
 def test_a_frames_heads_are_scored_in_passes_in_their_order(monkeypatch):

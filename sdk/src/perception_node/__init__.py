@@ -34,7 +34,7 @@ PROTOCOL = 1
 # resources: the node ran out of memory (GPU or RAM). Terminal like the others: the same input on the same device would
 # run out again, so the fix is a smaller memory setting in the graph's config, or another device.
 ERROR_CODES = ("transient", "input", "schema", "privacy", "licence", "resources", "internal")
-MEMORY_SETTINGS = ("batch_size", "piece_seconds")   # config keys that trade memory for speed, named in the message
+MEMORY_SETTINGS = ("batch_size",)   # config keys that trade memory for speed, named in the message
 
 
 # The share of a GPU's memory budget a node plans to fill: the rest is for what its cost formula leaves out (the
