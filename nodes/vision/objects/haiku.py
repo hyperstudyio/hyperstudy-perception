@@ -138,10 +138,28 @@ def spent(tokens_in: int, tokens_out: int) -> float:
     return round((tokens_in * PRICE_PER_MTOK[0] + tokens_out * PRICE_PER_MTOK[1]) / 1e6, 4)
 
 
+NAMES_A_CALL = 400   # names classed in one call: a reply of ~10k tokens, whatever the video's length
+REPLY_ROOM = 12000   # tokens a reply may take beyond its answer: Haiku 5.5 thinks by default, and max_tokens counts it
+
+
 def name_classes_max_tokens(n_names: int) -> int:
-    """Room for the name classification's reply: the bake-off's 4000 tokens for a clip's few dozen names, and about 40
-    a name beyond that (an entry is ~25 tokens), so a long film's vocabulary is not cut off."""
-    return max(4000, 2000 + 40 * n_names)
+    """The ceiling on a name classification's reply: its answer (an entry is ~25 tokens; 40 a name allows for long
+    ones) and room to think. A ceiling costs nothing, and one set for the answer alone cut off a 45-minute video's
+    vocabulary after every shot was captioned (the reply's thinking counts too)."""
+    return REPLY_ROOM + 40 * n_names
+
+
+def name_batches(names: list[str]) -> list[list[str]]:
+    """The names in calls of NAMES_A_CALL at most, so a reply's length does not grow with the video."""
+    return [names[i:i + NAMES_A_CALL] for i in range(0, len(names), NAMES_A_CALL)]
+
+
+def names_prompt(names: list[str], families: list[str]) -> str:
+    """One call's prompt: a later call of a long vocabulary is told the families the earlier ones used, since a family
+    groups names across the whole video."""
+    earlier = ("\n\nFamilies already used for this video's other names (use one of these where it fits, exactly as "
+               "written; make a new family only when none does):\n" + "\n".join(families)) if families else ""
+    return NAMES_INSTRUCTIONS + earlier + "\n\nNames:\n" + "\n".join(names)
 
 
 def reply_json(response):
@@ -187,7 +205,7 @@ class Haiku:
         self.client = anthropic.Anthropic(api_key=api_key)
         self.spend = spend
 
-    def ask(self, content: list, schema: dict, max_tokens: int = 1000):
+    def ask(self, content: list, schema: dict, max_tokens: int = 8000):
         import anthropic
         request = dict(model=MODEL, max_tokens=max_tokens, messages=[{"role": "user", "content": content}],
                        output_config={"effort": "medium", "format": {"type": "json_schema", "schema": schema}})
@@ -209,8 +227,13 @@ class Haiku:
         return self.ask([jpeg_block(b) for b in images] + [{"type": "text", "text": prompt}], VOCAB_SCHEMA)["objects"]
 
     def name_classes(self, names: list[str]) -> list[dict]:
-        text = NAMES_INSTRUCTIONS + "\n\nNames:\n" + "\n".join(names)
-        return self.ask([{"type": "text", "text": text}], NAMES_SCHEMA, max_tokens=name_classes_max_tokens(len(names)))["names"]
+        answer, families = [], []
+        for batch in name_batches(names):
+            got = self.ask([{"type": "text", "text": names_prompt(batch, families)}], NAMES_SCHEMA,
+                           max_tokens=name_classes_max_tokens(len(batch)))["names"]
+            answer += got
+            families += [f for f in dict.fromkeys(e["family"] for e in got) if f not in families]
+        return answer
 
     def check_crops(self, label: str, strips: list[bytes]) -> list[dict]:
         """strips: each track's crop-check image as JPEG (jpeg(), made by the track step)."""
@@ -218,4 +241,4 @@ class Haiku:
         for k, strip in enumerate(strips, 1):
             content += [{"type": "text", "text": f"view {k}"}, jpeg_block(strip)]
         content.append({"type": "text", "text": verify_instructions(label, len(strips))})
-        return self.ask(content, VERIFY_SCHEMA, max_tokens=4000)["views"]
+        return self.ask(content, VERIFY_SCHEMA, max_tokens=REPLY_ROOM)["views"]

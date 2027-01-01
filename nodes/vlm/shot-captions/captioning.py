@@ -17,6 +17,9 @@ import time
 
 from perception_node import NodeError
 
+# a caption's ceiling: its JSON is a few hundred tokens, and the rest is room for the model's thinking, which counts
+# toward max_tokens and grows with the effort chosen. A ceiling costs nothing; a reply cut off fails the step
+MAX_TOKENS = 12000
 PRICE_PER_MTOK = {"claude-haiku-5-5": (0.10, 0.50), "claude-opus-5-5": (4.00, 20.00)}   # input, output (USD)
 
 SCHEMA = {
@@ -117,7 +120,7 @@ def caption(client, model, effort, prompt, images, spend, schema=None):
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(b).decode()}}
                for b in images] + [{"type": "text", "text": prompt}]
     try:
-        response = client.messages.create(model=model, max_tokens=4000, messages=[{"role": "user", "content": content}],
+        response = client.messages.create(model=model, max_tokens=MAX_TOKENS, messages=[{"role": "user", "content": content}],
                                           output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema or SCHEMA}})
     except (anthropic.RateLimitError, anthropic.InternalServerError, anthropic.APIConnectionError) as e:
         raise NodeError("transient", f"{type(e).__name__}: {e}") from None   # the SDK already retried twice

@@ -11,7 +11,7 @@ import pytest
 
 from budget import GB, segment_bytes, shot_frame_count, too_long
 from conftest import level
-from haiku import name_classes_max_tokens, reply_json
+from haiku import NAMES_A_CALL, NAMES_INSTRUCTIONS, Haiku, name_batches, name_classes_max_tokens, reply_json
 from perception_node import NodeError
 from shot_frames import shot_frames
 
@@ -37,14 +37,45 @@ def test_a_refusal_is_the_inputs():
     assert e.value.code == "input"
 
 
-def test_the_name_classification_has_room_for_every_name():
-    """The bake-off's 4000 tokens for a clip's few dozen names; about 40 tokens a name beyond that (an entry is ~25),
-    so a film's vocabulary is not cut off."""
-    assert name_classes_max_tokens(27) == 4000   # OOO's vocabulary: the bake-off's call, unchanged
-    for n in (150, 400, 2000):
-        assert name_classes_max_tokens(n) >= 40 * n
+def test_the_name_classification_has_room_for_every_name_and_for_thinking():
+    """About 40 tokens a name (an entry is ~25) and room to think besides: Haiku 5.5 thinks by default and max_tokens
+    counts it, which cut off a 45-minute video's names when the ceiling was the answer's alone."""
+    for n in (27, 150, NAMES_A_CALL):
+        assert name_classes_max_tokens(n) >= 40 * n + 12000
+    assert name_classes_max_tokens(NAMES_A_CALL) <= 128000   # what the model can return at all
     entry = json.dumps({"name": "yellow cardigan", "family": "upper-body clothing", "kind": "individual", "worn": True})
     assert len(entry) / 3 < 40   # well under 40 tokens, at ~3 characters a token
+
+
+def test_a_long_vocabulary_is_classed_in_calls_of_a_fixed_size_that_share_their_families():
+    """A reply's length does not grow with the video: the names go NAMES_A_CALL at a time, and a later call is told the
+    families the earlier ones used, as a family groups names across the whole video. A clip's vocabulary is one call,
+    with the prompt it always had."""
+    asked = []
+
+    class Stub(Haiku):
+        def __init__(self):
+            pass
+
+        def ask(self, content, schema, max_tokens=0):
+            text = content[0]["text"]
+            names = text.split("\n\nNames:\n")[1].split("\n")
+            asked.append((text, max_tokens, names))
+            return {"names": [{"name": n, "family": "chair" if n.startswith("chair") else f"family of call {len(asked)}",
+                               "kind": "individual", "worn": False} for n in names]}
+
+    few = ["necklace", "pearl necklace"]
+    assert [e["name"] for e in Stub().name_classes(few)] == few
+    assert asked[0][0] == NAMES_INSTRUCTIONS + "\n\nNames:\n" + "\n".join(few) and len(asked) == 1
+    asked.clear()
+    many = sorted(f"chair {i}" for i in range(NAMES_A_CALL)) + sorted(f"thing {i}" for i in range(NAMES_A_CALL + 5))
+    answer = Stub().name_classes(many)
+    assert [e["name"] for e in answer] == many and [len(a[2]) for a in asked] == [NAMES_A_CALL, NAMES_A_CALL, 5]
+    assert name_batches(many) == [a[2] for a in asked]
+    assert "Families already used" not in asked[0][0]
+    assert asked[1][0].split("\n\nNames:\n")[0].endswith("\nchair")                       # the first call's one family
+    assert asked[2][0].split("\n\nNames:\n")[0].endswith("\nchair\nfamily of call 2")     # each once, in order
+    assert all(limit == name_classes_max_tokens(len(names)) for _, limit, names in asked)
 
 
 def test_a_shots_frames_are_counted_as_shot_frames_counts_them(clip):
