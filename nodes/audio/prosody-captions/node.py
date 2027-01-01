@@ -82,12 +82,14 @@ with Node() as node:
         i, j = u["samples"]
         text = sc.prompt(units, k)
 
+        asks = dict(model=sc.GPT_MODEL, modalities=["text"],
+                    tools=[{"type": "function", "function": {"name": "record_style", "description": "Record how the target is said",
+                                                             "parameters": sc.CAPTION_SCHEMA, "strict": True}}],
+                    tool_choice={"type": "function", "function": {"name": "record_style"}})
+
         def ask():
             r = call(lambda: client.chat.completions.create(
-                model=sc.GPT_MODEL, modalities=["text"],
-                tools=[{"type": "function", "function": {"name": "record_style", "description": "Record how the target is said",
-                                                         "parameters": sc.CAPTION_SCHEMA, "strict": True}}],
-                tool_choice={"type": "function", "function": {"name": "record_style"}},
+                **asks,
                 messages=[{"role": "system", "content": sc.GPT_INSTRUCTIONS},
                           {"role": "user", "content": [{"type": "text", "text": text},
                                                        {"type": "input_audio", "input_audio": {"data": wav_b64(pcm[2 * i:2 * j]), "format": "wav"}}]}]))
@@ -100,7 +102,8 @@ with Node() as node:
                                       "usage": r.usage.model_dump(mode="json")}
         # what the reply answers: kept once it is the schema's, so an attempt after a failure elsewhere in the step
         # does not pay for it again (its usage is what it cost when it was paid for: the layer records that either way)
-        sent = {"call": "delivery-caption", "model": sc.GPT_MODEL, "instructions": sc.GPT_INSTRUCTIONS, "schema": sc.CAPTION_SCHEMA,
+        # (everything sent: the request as it goes, its instructions and prompt, and the clip by its hash)
+        sent = {"call": "delivery-caption", **asks, "instructions": sc.GPT_INSTRUCTIONS,
                 "text": text, "audio": hashlib.sha256(pcm[2 * i:2 * j]).hexdigest()}
         kept = node.kept(sent, ("arguments", "usage", "raw"), lambda r: sc.parse_caption(r["arguments"]))
 
@@ -116,14 +119,14 @@ with Node() as node:
         return {**got, "prompt": text, "ask": asked, "sent": sent, "asked_again": kept.get("asked_again") or []}
 
     def tag(description: str) -> dict:
-        sent = {"call": "delivery-tags", "model": sc.TAGGER, "instructions": sc.TAGGER_INSTRUCTIONS, "schema": sc.TAG_SCHEMA,
-                "description": description}
+        asks = dict(model=sc.TAGGER,
+                    response_format={"type": "json_schema", "json_schema": {"name": "tags", "schema": sc.TAG_SCHEMA, "strict": True}})
+        sent = {"call": "delivery-tags", **asks, "instructions": sc.TAGGER_INSTRUCTIONS, "description": description}
         kept = node.kept(sent, ("content", "usage", "raw"), lambda r: sc.parse_tags(r["content"]))
         if kept is not None:   # paid for by an earlier attempt
             return {"tags": sc.parse_tags(kept["content"]), "usage": kept["usage"], "raw": kept["raw"]}
         r = call(lambda: client.chat.completions.create(
-            model=sc.TAGGER,
-            response_format={"type": "json_schema", "json_schema": {"name": "tags", "schema": sc.TAG_SCHEMA, "strict": True}},
+            **asks,
             messages=[{"role": "system", "content": sc.TAGGER_INSTRUCTIONS},
                       {"role": "user", "content": f"Description:\n{description}"}]))
         d = r.usage.prompt_tokens_details
