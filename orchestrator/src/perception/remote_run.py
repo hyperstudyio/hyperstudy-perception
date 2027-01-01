@@ -415,8 +415,11 @@ class Remote:
                 verify = ""
             else:
                 self.rsync(str(local), f"{self.host.dest}:{incoming}/data")
+                # its name is never part of the script: a file's name is whatever its maker called it (a result that
+                # came from another host: its word), and is quoted as one argument here (security review)
                 verify = (f"got=$( (sha256sum {q(incoming)}/data 2>/dev/null || shasum -a 256 {q(incoming)}/data) | cut -d' ' -f1)\n"
-                          f"[ \"$got\" = {q(sha)} ] || {{ echo \"{path.name} arrived as $got, not {sha}: it changed since it was read\" >&2; exit 5; }}\n")
+                          f"[ \"$got\" = {q(sha)} ] || {{ printf '%s arrived as %s, not %s: it changed since it was read\\n' "
+                          f"{q(path.name)} \"$got\" {q(sha)} >&2; exit 5; }}\n")
             self.sh(f"{PUBLISH}\n{verify}"
                     f"touch {q(incoming)}/.complete && publish {q(incoming)} {q(folder)} && chmod -R a-w {q(folder)}")
         finally:
@@ -676,6 +679,7 @@ def follow(remote: Remote, run: str, on_event, after: int = 0) -> str:
 NODE_ID = re.compile(r"^[A-Za-z0-9_-]+$")           # as ir.NodeSpec.id
 PLACE = re.compile(r"^[a-z][a-z0-9-]*:[a-z]+$")      # as ir.NodeSpec.place
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+OUTPUT_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,254}$")   # a file a step writes as its output (no path, no space, no shell's)
 KEPT = re.compile(r"^[0-9a-f]{64}\.json$")           # a kept reply's file: the hash of what was sent (perception_node)
 MOST_KEPT, KEPT_BYTES = 200_000, 4 << 20             # a run's paid calls, and a reply's size, at the very most
 KIND = re.compile(r"^[a-z][a-z._-]{0,40}$")
@@ -971,6 +975,10 @@ def _objects(store: Store, objects: dict[str, set[str]], got: Path) -> int:
             files = list(src.iterdir())
             if len(files) != 1 or not files[0].is_file() or sha256_file(files[0]) != h:
                 raise RemoteError(f"{rel} is not the file its hash names")
+            # named as a step names a file it writes: the name is the host's word, and goes wherever the result does
+            # (to the step that reads it, to another machine the run is carried on at)
+            if src is not final and not OUTPUT_NAME.match(files[0].name):
+                raise RemoteError(f"{rel} holds a file whose name is not one a step gives its output")
         elif sha256_tree(src) != h:
             raise RemoteError(f"{rel} is not the folder its hash names")
         readable = src if shape == "tree" else next(src.iterdir())

@@ -354,6 +354,33 @@ def test_a_host_refuses_steps_given_as_done_that_are_not_the_runs(tmp_path, monk
         [f"kept-from/lab/r/c/{hex64}", f"kept/r/b/{hex64}"]
 
 
+def test_a_result_file_with_a_name_no_step_gives_is_not_imported_and_no_name_is_run_as_a_command(tmp_path, lab, capsys, monkeypatch):
+    """Security review of `remote continue`: a result's file name is the host's word, and went into the command that
+    checks an object sent on to another host. A name that is not one a step gives its output is refused at import; and
+    the command quotes whatever name it is given."""
+    graph = graph_file(tmp_path, [work("a", record_dir=str(tmp_path / "rec"))])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    there = Store(host_root(lab) / "coordinator")
+    a = json.loads(there.db.execute("SELECT outputs FROM tasks WHERE run_id=?", (run,)).fetchone()[0])["out"]
+    obj = Path(a["path"])
+    obj.parent.chmod(0o700)
+    obj.rename(obj.parent / "$(touch pwned).json")
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert code == 1 and "not one a step gives" in of(out, "error")[0]["problems"][0]
+    # and the check there of a file sent: its name is an argument, never part of the script
+    scripts = []
+    remote = remote_run.Remote(Hosts(tmp_path / "mac").load()["lab"])
+    real = remote.sh
+    monkeypatch.setattr(remote, "sh", lambda script, *a, **k: (scripts.append(script), real(script, *a, **k))[1])
+    odd = tmp_path / '$(touch pwned) "x".json'
+    odd.write_text("{}")
+    with pytest.raises(remote_run.RemoteError):   # sent under another hash than its own: the check there refuses it
+        remote.send_input(odd, "ab" * 32, run, "odd")
+    assert not list(tmp_path.rglob("pwned")) and not list(lab.rglob("pwned"))
+    assert any("'$(touch pwned) \"x\".json'" in s for s in scripts)
+
+
 def test_a_folder_a_finished_step_made_is_sent_to_the_run_that_carries_it_on(tmp_path, lab, capsys):
     """A result that is a folder (frames, crops) goes as one, and is filed there under the hash the store there computes
     for it: the step that reads it finds every file."""
