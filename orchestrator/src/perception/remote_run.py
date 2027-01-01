@@ -606,9 +606,20 @@ def inherit_kept(store: Store, run_from: str, run: str, nodes):
                     os.replace(part, to)
 
 
-def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, str], allow_uploads: bool,
-          allow_downloads: bool, linger_s: float | None = None, continues: str | None = None,
-          finished: dict[str, dict] | None = None) -> dict:
+def start(remote: Remote, run: str, *args, **kwargs) -> dict:
+    """_start, and a start that stops before anything of it reached the host's coordinator (the host out of reach, its
+    copy or the video not sent) leaves the run as it was for `continue` here (starting: review of #67)."""
+    try:
+        return _start(remote, run, *args, **kwargs)
+    except BaseException:
+        if not remote.start_sent:
+            not_started(run)
+        raise
+
+
+def _start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, str], allow_uploads: bool,
+           allow_downloads: bool, linger_s: float | None = None, continues: str | None = None,
+           finished: dict[str, dict] | None = None) -> dict:
     """Send what the run needs (module docstring, steps 1-4) and start it there: the host's answer. `linger_s`: the
     host is a pod made for the run, removed this long after the run ends (pod_run.py). `continues`, `finished`: the
     run carries on one of this store's, whose finished steps (finished_steps) it is given as done: each result a step
@@ -646,8 +657,10 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
     # nothing of this machine's paths: each input is named by its sha256 and file name (remote_coordinator.with_inputs)
     sent = {**doc, "inputs": {k: {**v, "uri": inputs[k]["filename"]} for k, v in doc["inputs"].items()}}
     if not had.get("start_sent"):   # a run not yet there: could it start? asked before the video is sent, not after
+        # (`done`: the steps it is given as done do not run there, so they need no place and no key: review of #68)
         remote.call("check", data=json.dumps({"graph": sent, "allow_uploads": allow_uploads, "nodes": remote.nodes,
-                                              "allow_downloads": allow_downloads, "keys": keys, "hf_account": account}).encode())
+                                              "allow_downloads": allow_downloads, "keys": keys, "hf_account": account,
+                                              "done": sorted(had.get("seeded") or {})}).encode())
     for name in graph.spec.inputs:
         remote.send_input(Path(mine["inputs"][name]), inputs[name]["sha256"], run, name)
     # a run that carries one on: the steps this record gives it as done (the first start's: a start asked again gives
@@ -905,7 +918,25 @@ def starting(run: str) -> None:
         here = Store(home()).db.execute("SELECT continued_here FROM runs WHERE id=?", (run,)).fetchone()
         if here and here["continued_here"]:
             raise RemoteError(f"run {run} was carried on on this machine (perception continue): it is no longer its host's to resume")
-        record(run).write_text(json.dumps({**json.loads(record(run).read_text()), "started_since_import": True}))
+        had = json.loads(record(run).read_text())
+        # (what it said before: a start that sends nothing puts it back, not_started)
+        record(run).write_text(json.dumps({**had, "started_since_import": True,
+                                           "started_before": had.get("started_since_import")}))
+
+
+def not_started(run: str) -> None:
+    """The start under way sent nothing to the host's coordinator: the run stands there as it stood, and the record
+    says of it what it said before (starting)."""
+    with importing(run):
+        try:
+            had = json.loads(record(run).read_text())
+        except (OSError, ValueError):
+            return
+        if "started_before" not in had:
+            return
+        before = had.pop("started_before")
+        had.pop("started_since_import", None)
+        record(run).write_text(json.dumps({**had, **({} if before is None else {"started_since_import": before})}))
 
 
 @contextlib.contextmanager

@@ -260,6 +260,13 @@ class Coordinator:
         if from_node not in graph.nodes:
             raise KeyError(f"run {run_id} has no node {from_node}")
         reset = {from_node} | graph.descendants(from_node)
+        # carried on elsewhere (`remote continue`): its steps left, and what it had left of its cap, are that run's.
+        # Run again here they would spend it twice (review of #68; as `continue` is refused)
+        by = self.store.db.execute("SELECT continued_by FROM runs WHERE id=?", (run_id,)).fetchone()
+        if by and by["continued_by"]:
+            from . import remote_run
+            if remote_run.stands(self.store, by["continued_by"]):
+                raise ValueError(remote_run.carried_on_already(run_id, by["continued_by"]))
         if not use_cache:
             # run whatever the cache holds: and whatever replies its earlier attempts (here, or on a host the run came
             # back from) kept, which would answer its calls as the cache would its whole (review of #66)

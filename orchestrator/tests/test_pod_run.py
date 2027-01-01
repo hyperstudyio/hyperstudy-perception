@@ -236,6 +236,9 @@ def test_a_run_that_failed_on_its_pod_is_carried_on_on_a_new_one(tmp_path, runpo
     code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--dry-run")
     [plan] = of(out, "remote_plan")
     assert plan["pod"]["run_max_cost_usd"] < 5
+    # and of that only what its API steps had left: not what the first pod's reservation did not cost
+    had = json.loads(remote_run.record(first).read_text())
+    assert plan["pod"]["run_max_cost_usd"] == pytest.approx(had["graph_doc"]["policy"]["max_cost_usd"], abs=1e-3)
     code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--max-cost-usd", "5")
     assert code == 0, [(o.get("node"), o.get("kind"), o.get("message"), o.get("problems")) for o in out if o["type"] in ("event", "error")]
     run = of(out, "run.created")[0]["run"]
@@ -293,6 +296,23 @@ def test_the_imported_run_keeps_the_cap_it_was_given(tmp_path, runpod, capsys):
     run = of(out, "run.created")[0]["run"]
     code, out = perception(capsys, "status", run)
     assert of(out, "status")[0]["max_cost_usd"] == 5
+
+
+def test_a_run_carried_on_here_after_its_pod_no_longer_holds_the_pods_unused_reservation(tmp_path, runpod, capsys):
+    """Review of annotator #75: a pod run's cap here is what its API steps may spend and its pod's reservation.
+    Carried on here with that cap, its API steps could spend what the pod did not."""
+    nodes = [work(tmp_path, "a", fail="input", fail_until=1)]
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, nodes)), "--allow-uploads", "--max-cost-usd", "5")
+    run = of(out, "run.created")[0]["run"]
+    assert code == 1 and of(out, "fetched") and not runpod.pods
+    had = json.loads(remote_run.record(run).read_text())
+    api, cost = had["graph_doc"]["policy"]["max_cost_usd"], had["pod"]["charged_usd"]
+    [before] = of(perception(capsys, "status", run)[1], "status")
+    assert before["max_cost_usd"] == 5 and api < 5 and api + cost < 5
+    code, out = perception(capsys, "continue", run)
+    [now] = of(perception(capsys, "status", run)[1], "status")
+    assert now["max_cost_usd"] == pytest.approx(api + cost)
+    assert now["max_cost_usd"] - before["spent_usd"] == pytest.approx(api - (before["spent_usd"] - cost))   # what its API steps had left
 
 
 def test_a_pods_gpus_have_the_memory_the_graphs_steps_need():

@@ -658,8 +658,14 @@ def cmd_check(args) -> int:
     p = make_plan(Coordinator(store, reg, backends(), keys), graph, allow_downloads=bool(spec.get("allow_downloads")),
                   allow_uploads=bool(spec.get("allow_uploads")), have_inputs=False)
     nothing_cached = store.db.execute("SELECT 1 FROM cache LIMIT 1").fetchone() is None
-    bad = [n for n in p.nodes if not n.where or (set(n.missing_secrets) & set(n.secrets))
-           or (nothing_cached and (n.missing_secrets or (n.downloads and not p.allow_downloads)))]
+    # the steps the run will be given as done (a run carried on here) do not run: nothing of their plan is a reason
+    # (as a start leaves them out; the start itself checks what it is given for each)
+    done = spec.get("done") or []
+    if not isinstance(done, list) or not all(isinstance(n, str) and n in graph.nodes for n in done):
+        raise Refusal("the steps given as done are not steps of this graph")
+    bad = [n for n in p.nodes if n.id not in done and (
+           not n.where or (set(n.missing_secrets) & set(n.secrets))
+           or (nothing_cached and (n.missing_secrets or (n.downloads and not p.allow_downloads))))]
     if bad:
         print(json.dumps({"ok": False, "plan": plan_json(p), "problems": plan_problems(p, bad)}), flush=True)
         return 1

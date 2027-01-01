@@ -462,6 +462,23 @@ def test_a_run_with_no_step_finished_is_carried_on_there_with_the_replies_it_pai
     assert json.loads((Path(rec) / "b-1.asked").read_text()) is False      # not asked again there
 
 
+def test_a_finished_step_that_needs_a_key_does_not_stop_the_run_from_going_there(tmp_path, lab, capsys, monkeypatch):
+    """Review of #68: the host's check before anything is sent planned every step, and refused the run for the key of
+    a step that had finished (its key, rightly, is not sent): the case this is for, a paid step done and a later one
+    failed."""
+    rec = str(tmp_path / "rec")
+    monkeypatch.setenv("TEST_API_KEY", KEY)
+    graph = graph_file(tmp_path, [keyed("k", "$inputs.seed", rec), work("b", "$nodes.k.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    assert all(s["keys"] == {} for s in starts(tmp_path))       # the finished step's key went nowhere
+    assert [e["node"] for e in out if e["type"] == "event" and e["kind"] == "task.started"] == ["b"]
+
+
 def test_a_run_is_carried_on_once(tmp_path, lab, capsys):
     """Review of #68: nothing said a run had been carried on, so it could be again (there as another run, or here),
     each time with what it had left of its cap to spend and its replies to pay for."""
@@ -476,6 +493,8 @@ def test_a_run_is_carried_on_once(tmp_path, lab, capsys):
     code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
     assert code == 1 and f"was carried on as run {run} on lab" in str(of(out, "error")[0]["problems"]), out
     code, out = perception(capsys, "continue", first)
+    assert code == 1 and f"was carried on as run {run}" in str(of(out, "error")[0]["problems"]), out
+    code, out = perception(capsys, "rerun", first, "--from", "b")       # nor run again here from a step of it
     assert code == 1 and f"was carried on as run {run}" in str(of(out, "error")[0]["problems"]), out
     code, out = perception(capsys, "continue", first, "--dry-run")
     [plan] = of(out, "plan")
@@ -1627,6 +1646,24 @@ def test_a_start_under_way_and_a_continue_here_find_each_other(tmp_path, lab, ca
     assert remote_run.started_since_import(run) == "lab"
     code, out = perception(capsys, "continue", run)
     assert code == 1 and "since it was last fetched" in str(of(out, "error")[0]["problems"]), out
+    # a start that sent nothing (the host out of reach) leaves it as it was: fetched, and to be carried on here
+    remote_run.not_started(run)
+    assert remote_run.started_since_import(run) is None and "started_before" not in json.loads(remote_run.record(run).read_text())
+    hosts = tmp_path / "mac" / "hosts.json"
+    kept = hosts.read_text() if hosts.exists() else None
+    real = remote_run.Remote.copy
+    try:
+        remote_run.Remote.copy = property(lambda self: (_ for _ in ()).throw(remote_run.RemoteError("lab cannot be reached")))
+        code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads", "--run-id", run)
+    finally:
+        remote_run.Remote.copy = real
+    assert code == 1 and remote_run.started_since_import(run) is None, out
+    # one that was sent and never fetched, on a host gone for good: said so, it is carried on as it is here
+    remote_run.starting(run)
+    code, out = perception(capsys, "continue", run, "--not-fetched", "--dry-run")
+    assert of(out, "plan") and not of(out, "error"), out
+    remote_run.not_started(run)
+    remote_run.starting(run)
     # a record from before this was kept says nothing: a run that may be going there is fetched first, and one with
     # nowhere to run (its pod deleted) is not held up
     path = remote_run.record(run)
