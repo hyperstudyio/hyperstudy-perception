@@ -8,10 +8,10 @@ def test_the_sizes_depend_on_the_frame_and_the_kind_of_device_alone():
     assert sizing.frames("cuda", 1920, 1080, 32) == 32        # 10.6 GB of a 24 GB card's 19.3
     assert sizing.frames("cuda", 3840, 2160, 32) == 14        # 4K: 41 GB at 32
     assert sizing.frames("cuda", 1920, 1080, 8) == 8          # never above the setting
-    assert sizing.frames("mps", 1920, 1080, 32) == 12         # a 16 GB Mac: 16.3 GB at 32
+    assert sizing.frames("mps", 1920, 1080, 32) == 8          # a 16 GB Mac: 16.3 GB at 32
     assert sizing.frames("mps", 7680, 4320, 32) == 1          # not one fits: one is tried, and the node says what it needs
     assert sizing.frames("cpu", 1920, 1080, 32) == 32
-    assert sizing.faces("cuda") == 256 and sizing.faces("mps") == 248 and sizing.faces("cpu") == 256
+    assert sizing.faces("cuda") == 256 and sizing.faces("mps") == 174 and sizing.faces("cpu") == 256
     assert sizing.record(19, 256) == {"batch_size": 19, "faces_per_pass": 256}
 
 
@@ -30,3 +30,12 @@ def test_the_least_card_of_a_pod_takes_a_4k_video():
     budget = (23.43 - CUDA_OVERHEAD_GB) * GPU_HEADROOM       # min(given, free + reserved) * GPU_HEADROOM, in GB
     for w, h in ((1920, 1080), (3840, 2160)):
         assert sizing.needs_gb("cuda", w, h, sizing.frames("cuda", w, h, 32), sizing.faces("cuda")) <= budget
+
+
+def test_a_16_gb_mac_takes_the_sizes_chosen_for_it():
+    """The sizes fit what Node.gpu_budget() gives of a 16 GB Mac, were Metal to recommend it only 0.55 of its memory
+    (two thirds is what is said of one; a 128 GB Mac measures 0.84)."""
+    from perception_node import GPU_HEADROOM
+    budget = 16 * 0.55 * GPU_HEADROOM
+    for w, h in ((1280, 720), (1920, 1080), (3840, 2160)):
+        assert sizing.needs_gb("mps", w, h, sizing.frames("mps", w, h, 32), sizing.faces("mps")) <= budget
