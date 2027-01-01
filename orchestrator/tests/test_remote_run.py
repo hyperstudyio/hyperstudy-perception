@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -179,6 +180,49 @@ def test_a_run_coordinated_on_a_host_runs_there_detached_and_is_fetched_into_thi
     assert code == 0 and of(out, "status")[0]["tasks"][0]["ran_on"]["place"] == "ssh-lab:cpu"
     code, out = perception(capsys, "artifacts", run_id)
     assert {a["node"]: a["hash"] for a in of(out, "artifacts")[0]["artifacts"]}["b"] == b["hash"]
+
+
+def test_the_replies_a_runs_steps_kept_there_come_back_with_it_even_when_it_failed(tmp_path, lab, capsys):
+    """A step keeps each reply it paid for in its run's folder of the store it runs beside (its request's keep_dir). A
+    run that failed there is imported with them, so carried on here it pays for none again. Only a reply's own file is
+    brought: a name that is not one, a link, a folder of another run or of no node of this one stay there."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail="input", fail_until=9)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run_id = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    root = host_root(lab) / "coordinator"   # the store its coordinator keeps there
+    [request] = [json.loads(p.read_text()) for p in lab.rglob("request.json") if p.parent.parent.name == "b"]
+    assert request["keep_dir"] == str(root / "kept" / run_id / "b"), sorted(str(p) for p in lab.rglob("request.json"))
+    good, other = "ab" * 32 + ".json", "cd" * 32 + ".json"
+    folder = root / "kept" / run_id / "b"
+    folder.mkdir(parents=True)
+    (folder / good).write_text('{"reply":{"description":"x"}}')
+    (folder / "notes.json").write_text("{}")
+    (folder / other).symlink_to(folder / good)
+    for elsewhere in (root / "kept" / run_id / "nobody", root / "kept" / "another-run" / "b"):
+        elsewhere.mkdir(parents=True)
+        (elsewhere / good).write_text('{"reply":1}')
+    code, out = perception(capsys, "remote", "fetch", "lab", run_id)
+    assert not of(out, "error"), out
+    mine = tmp_path / "mac" / "kept"
+    assert sorted(p.relative_to(mine).as_posix() for p in mine.rglob("*") if not p.is_dir()) == [f"{run_id}/b/{good}"]
+    assert json.loads((mine / run_id / "b" / good).read_text()) == {"reply": {"description": "x"}}
+    assert Store(tmp_path / "mac").db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()["status"] == "failed"
+
+
+def test_a_kept_reply_the_host_names_anywhere_but_its_runs_folder_is_refused():
+
+    hex64 = "ab" * 32
+    graph = SimpleNamespace(nodes={"a": None})
+    dump = {"run": {"id": "r", "status": "failed", "created_at": 1.0, "finished_at": 2.0, "max_cost_usd": 0.0, "spent_usd": 0.0},
+            "tasks": [{"node_id": "a", "attempt": 1, "state": "failed", "cost_usd": 0.0, "gpu_vram_gb": 0.0}]}
+    assert remote_run.checked({**dump, "kept": [f"kept/r/a/{hex64}.json"]}, "r", graph)["kept"] == [f"kept/r/a/{hex64}.json"]
+    assert remote_run.checked(dump, "r", graph)["kept"] == []   # a host whose pipeline keeps none
+    for bad in (f"kept/other/a/{hex64}.json", f"kept/r/b/{hex64}.json", f"kept/r/a/../a/{hex64}.json", "kept/r/a/notes.json",
+                f"objects/{hex64}.json", f"/etc/{hex64}.json", 7):
+        with pytest.raises(remote_run.RemoteError, match="kept reply"):
+            remote_run.checked({**dump, "kept": [bad]}, "r", graph)
 
 
 def test_a_fetched_runs_bundle_is_the_one_exported_there_and_this_store_exports_the_same_layers(tmp_path, lab, capsys):

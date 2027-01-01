@@ -73,6 +73,9 @@ class NativeBackend(Backend):
     def missing_tools(self, runner: Runner) -> list[str]:
         return [] if self.probe_capabilities().tools.get("uv") else ["uv"]
 
+    def keep_dir(self, root: Path, run: str, node: str) -> Path | None:
+        return root / "kept" / run / node
+
     def stage_inputs(self, attempt_dir: Path, inputs: dict[str, Artifact]) -> dict[str, dict]:
         # same machine: the node reads published objects in place (they are read-only)
         return {name: {"type": a.type, "sha256": a.hash, "path": str(a.path)} for name, a in inputs.items()}

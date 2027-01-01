@@ -22,6 +22,7 @@ input (the inputs cannot be processed), schema, privacy, licence (terminal). Any
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -131,6 +132,40 @@ class Node:
         if not value:
             raise NodeError("input", f"secret {name} is not set")
         return value
+
+    # --- replies kept between attempts -------------------------------------------------------------------------
+
+    def _kept_file(self, sent) -> Path | None:
+        """Where the reply to `sent` is kept: the request's keep_dir (the run's, for this node: every attempt of it has
+        the same one), under the hash of what was sent. None where the coordinator gave no folder."""
+        folder = self.request.get("keep_dir")
+        if not folder:
+            return None
+        key = hashlib.sha256(json.dumps(sent, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return Path(folder) / f"{key}.json"
+
+    def kept(self, sent):
+        """The reply kept for exactly `sent` (JSON: a paid call's whole request, its media as hashes), or None. A step
+        that pays for each of many calls asks this first, so an attempt after a failure pays only for the calls the
+        earlier ones did not finish."""
+        path = self._kept_file(sent)
+        if path is None or path.is_symlink() or not path.is_file():
+            return None
+        try:
+            return json.loads(path.read_text())["reply"]
+        except (ValueError, KeyError, TypeError):
+            return None   # not a kept reply: asked again, and written over
+
+    def keep(self, sent, reply) -> None:
+        """Keep `reply` (JSON) as the answer to `sent`, as soon as it is paid for. Written beside its place and moved
+        there, so a reply is whole or absent (the calls of one step may be made on several threads)."""
+        path = self._kept_file(sent)
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}")
+        part.write_text(json.dumps({"reply": reply}, separators=(",", ":")))
+        os.replace(part, path)
 
     # --- outputs ---------------------------------------------------------------------------------------------
 

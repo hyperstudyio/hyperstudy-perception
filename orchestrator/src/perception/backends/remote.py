@@ -115,6 +115,9 @@ class SshBackend(NativeBackend):
     runner_kind = "native"
     remote = True
 
+    def keep_dir(self, root, run, node):
+        return None   # the node runs on the host, beside no store of this run's: its attempts keep nothing
+
     def __init__(self, host: Host, runner_kind: str = "native", python: str | None = None, lost_after_s: float = 600):
         """`runner_kind="self"` with `python` (an interpreter on the other machine that has the node SDK) is for tests."""
         super().__init__()

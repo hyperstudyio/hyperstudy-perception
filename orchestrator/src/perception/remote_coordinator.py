@@ -723,8 +723,8 @@ def cmd_cancel(args) -> int:
 
 
 def cmd_dump(args) -> int:
-    """What `remote fetch` reads, once the run has ended: its run, task and event rows and each final attempt's log
-    (relative to the store; the bundle is exported on that machine, from what it checked). The other machine trusts none of it but what it checks: it
+    """What `remote fetch` reads, once the run has ended: its run, task and event rows, each final attempt's log and
+    the replies its steps kept (relative to the store; the bundle is exported on that machine, from what it checked). The other machine trusts none of it but what it checks: it
     copies the objects the tasks' outputs name from their places in the store (Store.object_dir) and checks each against
     its hash, and makes cache rows only from tasks whose keys it computes itself (remote_run, fetch and import)."""
     store = Store(home())
@@ -742,8 +742,13 @@ def cmd_dump(args) -> int:
         log = store.root / "work" / run / t["node_id"] / str(t["attempt"]) / "log.txt"
         if t["attempt"] and log.is_file() and not log.is_symlink():
             logs.append({"node": t["node_id"], "attempt": t["attempt"], "path": log.relative_to(store.root).as_posix()})
+    # the replies its steps paid for and kept (perception_node.keep), whatever became of the step: a run that failed
+    # here is carried on from them on the machine that imports it
+    kept = sorted(f.relative_to(store.root).as_posix() for t in tasks
+                  for f in (store.root / "kept" / run / t["node_id"]).glob("*.json")
+                  if re.fullmatch(r"[0-9a-f]{64}\.json", f.name) and f.is_file() and not f.is_symlink())
     events = [dict(e) for e in store.events(run)]
-    answer(run=dict(row), tasks=tasks, logs=logs, events=events)
+    answer(run=dict(row), tasks=tasks, logs=logs, events=events, kept=kept)
     return 0
 
 

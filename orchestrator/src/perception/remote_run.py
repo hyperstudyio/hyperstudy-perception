@@ -529,6 +529,8 @@ def follow(remote: Remote, run: str, on_event, after: int = 0) -> str:
 NODE_ID = re.compile(r"^[A-Za-z0-9_-]+$")           # as ir.NodeSpec.id
 PLACE = re.compile(r"^[a-z][a-z0-9-]*:[a-z]+$")      # as ir.NodeSpec.place
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+KEPT = re.compile(r"^[0-9a-f]{64}\.json$")           # a kept reply's file: the hash of what was sent (perception_node)
+MOST_KEPT, KEPT_BYTES = 200_000, 4 << 20             # a run's paid calls, and a reply's size, at the very most
 KIND = re.compile(r"^[a-z][a-z._-]{0,40}$")
 TASK_STATES = {"succeeded", "cached", "failed", "canceled"}
 RUN_STATES = {"succeeded", "failed", "canceled"}
@@ -643,8 +645,16 @@ def checked(dump: dict, run: str, graph: Graph) -> dict:
             raise RemoteError("an event of the host's is not one")
         events.append({"id": e["id"], "node_id": node, "kind": e["kind"], "message": _text(e.get("message"), "event") or "",
                        "at": _number(e.get("at"), "event time", none=False)})
+    kept = []
+    for path in dump.get("kept") or []:   # absent from a host whose pipeline keeps none
+        parts = path.split("/") if isinstance(path, str) else []
+        if len(parts) != 4 or parts[:2] != ["kept", run] or parts[2] not in nodes or not KEPT.match(parts[3]):
+            raise RemoteError(f"a kept reply the host named ({path!r}) is not where its store keeps one of this run's")
+        kept.append(path)
+    if len(kept) > MOST_KEPT:
+        raise RemoteError(f"the host names {len(kept)} kept replies, more than a run's steps make")
     run_row = {f: _number(r.get(f), f, none=f == "finished_at") for f in ("created_at", "finished_at", "max_cost_usd", "spent_usd")}
-    return {"run": {**run_row, "status": r["status"]}, "tasks": tasks, "logs": logs, "events": events}
+    return {"run": {**run_row, "status": r["status"]}, "tasks": tasks, "logs": logs, "events": events, "kept": kept}
 
 
 _importing: set[str] = set()   # the runs this process holds `importing` for
@@ -683,6 +693,31 @@ def fetch(remote: Remote, run: str, output: Path) -> dict:
         return _fetch(remote, run, output)
 
 
+def keep_replies(store: Store, kept: list[str], got: Path) -> int:
+    """The replies the run's steps paid for on the host, into this store's own place for them (kept/RUN/NODE), so the
+    run carried on here (rerun) asks for none of them again. Each is a regular file of JSON no larger than a reply, at
+    a path `checked` passed; one this store already has is left as it is. Returns how many were added. What a reply
+    says is the host's word, as every result of the run is: it is read by the step that asked, as that step's."""
+    added = 0
+    for rel in kept:
+        to = store.root / rel
+        if to.exists() or to.is_symlink():
+            continue
+        src = _within(got, rel)
+        if src.is_symlink() or not src.is_file() or src.stat().st_size > KEPT_BYTES:
+            continue
+        try:
+            json.loads(src.read_text())
+        except ValueError:
+            continue
+        to.parent.mkdir(parents=True, exist_ok=True)
+        part = to.with_name(f".{to.name}.{os.getpid()}")
+        shutil.copyfile(src, part)
+        os.replace(part, to)
+        added += 1
+    return added
+
+
 def _fetch(remote: Remote, run: str, output: Path) -> dict:
     from .manifests import Registry
     from .ir import GraphError, compile_graph
@@ -714,7 +749,8 @@ def _fetch(remote: Remote, run: str, output: Path) -> dict:
         for t in dump["tasks"].values():
             for a in t["outputs"].values():
                 objects.setdefault(store.object_dir(a["shape"], a["hash"]).relative_to(store.root).as_posix(), set()).add(a["type"])
-        wanted = [o for o in objects if not (store.root / o).exists()] + list(dump["logs"].values())
+        wanted = ([o for o in objects if not (store.root / o).exists()] + list(dump["logs"].values())
+                  + [k for k in dump["kept"] if not (store.root / k).exists()])
         if dump["run"]["status"] == "succeeded" and (output / "manifest.json").exists() and not own_bundle(output, run):
             raise RemoteError(f"{output} already holds a bundle (of another run)")
         got.mkdir()
@@ -725,6 +761,7 @@ def _fetch(remote: Remote, run: str, output: Path) -> dict:
             for d in [got, *(p for p in got.rglob("*") if p.is_dir() and not p.is_symlink())]:
                 d.chmod(0o700)   # rsync keeps the host's read-only folders so: they are checked, moved and removed here
         imported = import_run(store, remote.host, run, graph, mine, dump, got, objects)
+        keep_replies(store, dump["kept"], got)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     # the bundle, exported here from the run just imported (its objects checked against their hashes), never one the host

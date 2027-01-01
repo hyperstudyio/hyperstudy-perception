@@ -308,6 +308,12 @@ class Backend(ABC):
     def output_dir(self, attempt_dir: Path) -> Path:
         return self.work_dir(attempt_dir) / "out"
 
+    def keep_dir(self, root: Path, run: str, node: str) -> Path | None:
+        """Where a node's attempts keep the replies they paid for, between them (perception_node's kept and keep): one
+        folder for the run's node, in the store the node runs beside. None where the node does not run beside this
+        store (a step placed on another machine keeps nothing: each of its attempts asks again)."""
+        return None
+
     def collect(self, attempt_dir: Path) -> dict | None:
         """The node's response, read only if it is a regular file: the node controls this directory, and a symlink
         here could point anywhere."""

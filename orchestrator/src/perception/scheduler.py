@@ -487,6 +487,8 @@ class Coordinator:
             "gpu_budget_gb": gpu_budget_gb(m.resources.gpu, placement.runner.minimum_vram_gb, card),
             "inputs": placement.backend.stage_inputs(attempt_dir, inputs), "config": node.config,
             "out_dir": str(placement.backend.output_dir(attempt_dir)), "secrets": m.secrets,
+            # the replies its attempts paid for, kept between them (a step of many paid calls: perception_node.keep)
+            "keep_dir": (lambda d: str(d) if d else None)(placement.backend.keep_dir(self.store.root, run_id, node.id)),
             "producer": {"stage": m.stage or m.id, "stage_version": m.version, "models": [x.model_dump(exclude={"size_gb", "gated", "envs"}) for x in m.models_for(placement.runner)]},
         }
         (attempt_dir / "request.json").write_text(json.dumps(request, indent=1))

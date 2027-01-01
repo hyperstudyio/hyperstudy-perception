@@ -26,6 +26,7 @@ judges its own tracks), so they go WORKERS at a time (fan_out), and their answer
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 
@@ -201,8 +202,11 @@ class Haiku:
 
     STREAM_FROM = 16000   # the SDK wants a long reply streamed (a non-streaming request could time out)
 
-    def __init__(self, api_key: str, spend):
+    def __init__(self, api_key: str, spend, keeper=None):
+        """`keeper` (the node: kept, keep): each reply is kept as soon as it is paid for, and one kept for the same
+        request is returned without a call (an attempt after a failure pays only for the calls not yet answered)."""
         import anthropic
+        self.keeper = keeper
         self.client = anthropic.Anthropic(api_key=api_key)
         self.spend = spend
 
@@ -210,6 +214,11 @@ class Haiku:
         import anthropic
         request = dict(model=MODEL, max_tokens=max_tokens, messages=[{"role": "user", "content": content}],
                        output_config={"effort": "medium", "format": {"type": "json_schema", "schema": schema}})
+        # what the reply answers: everything sent but the ceiling (the same question under a higher one)
+        sent = {"call": "haiku", "model": MODEL, "output_config": request["output_config"],
+                "content": hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()}
+        if self.keeper is not None and (reply := self.keeper.kept(sent)) is not None:
+            return reply
         try:
             if max_tokens >= self.STREAM_FROM:
                 with self.client.messages.stream(**request) as stream:
@@ -221,7 +230,10 @@ class Haiku:
         except anthropic.AuthenticationError:
             raise NodeError("input", "the Anthropic API rejected the key (ANTHROPIC_API_KEY)") from None
         self.spend(response.usage.input_tokens, response.usage.output_tokens)   # billed even if the reply is then rejected
-        return reply_json(response)
+        reply = reply_json(response)
+        if self.keeper is not None:
+            self.keeper.keep(sent, reply)
+        return reply
 
     def vocabulary(self, images: list[bytes], earlier: set[str]) -> list[str]:
         prompt = f"{VOCAB_INSTRUCTIONS}\n\nNames used in earlier shots: {', '.join(sorted(earlier)) or '(none yet)'}"
