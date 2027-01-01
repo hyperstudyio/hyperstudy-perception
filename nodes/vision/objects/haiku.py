@@ -145,8 +145,8 @@ NAME_TOKENS = 100    # a name's share of its call's ceiling: its entry (~25 toke
 def name_classes_max_tokens(n_names: int) -> int:
     """The ceiling on one name classification call: the bake-off's 4000 tokens and NAME_TOKENS a name. Haiku 5.5 thinks
     by default and max_tokens counts it, so a ceiling for the answer alone (40 a name) cut off a 45-minute video's
-    names after every shot was captioned. The ceiling is also the most the call can cost, which the steps' estimates
-    reserve (their manifests' cost: NAME_TOKENS a name, 8 names a shot at most)."""
+    names after every shot was captioned. The ceiling is also the most the call can cost, which the captions step's
+    estimate reserves (vlm.shot-captions-objects' cost: NAME_TOKENS a name, 8 names a shot at most)."""
     return 4000 + NAME_TOKENS * n_names
 
 
@@ -233,7 +233,8 @@ class Haiku:
             got = self.ask([{"type": "text", "text": names_prompt(batch, families)}], NAMES_SCHEMA,
                            max_tokens=name_classes_max_tokens(len(batch)))["names"]
             answer += got
-            families += [f for f in dict.fromkeys(e["family"] for e in got) if f not in families]
+            # once each, as linking.check_classes compares them: whatever their case and the space around them
+            families += [f for f in dict.fromkeys(e["family"].strip().lower() for e in got) if f not in families]
         return answer
 
     def check_crops(self, label: str, strips: list[bytes]) -> list[dict]:

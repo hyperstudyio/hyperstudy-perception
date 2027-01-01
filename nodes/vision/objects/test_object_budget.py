@@ -77,7 +77,8 @@ def test_a_long_vocabulary_is_classed_in_calls_of_a_fixed_size_that_share_their_
             text = content[0]["text"]
             names = text.split("\n\nNames:\n")[1].split("\n")
             asked.append((text, max_tokens, names))
-            return {"names": [{"name": n, "family": "chair" if n.startswith("chair") else f"family of call {len(asked)}",
+            # "Chair ": a family is listed to later calls as it is compared (lower case, no space around it)
+            return {"names": [{"name": n, "family": "Chair " if n.startswith("chair") else f"family of call {len(asked)}",
                                "kind": "individual", "worn": False} for n in names]}
 
     few = ["necklace", "pearl necklace"]
