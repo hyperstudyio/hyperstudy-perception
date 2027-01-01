@@ -141,10 +141,11 @@ def test_a_canceled_run_is_carried_on_too(home, capsys):
     db.execute("UPDATE tasks SET state='canceled', lease_owner='another', lease_expires=? WHERE run_id=? AND node_id='b'",
                (time.time() + 30, run))
     db.commit()
-    assert cli("continue", run) == 1
+    assert cli("continue", run, "--allow-uploads") == 1
     [e] = lines(capsys)
     assert e["type"] == "error" and "still held" in e["problems"][0]
-    assert db.execute("SELECT status FROM runs WHERE id=?", (run,)).fetchone()[0] == "canceled"   # as it was
+    # as it was: and a continue that was refused gave the run no leave to send data (review of #67)
+    assert tuple(db.execute("SELECT status, allow_uploads FROM runs WHERE id=?", (run,)).fetchone()) == ("canceled", 0)
     db.execute("UPDATE tasks SET lease_expires=? WHERE run_id=? AND node_id='b'", (time.time() - 1, run))
     db.commit()
     assert cli("continue", run) == 0

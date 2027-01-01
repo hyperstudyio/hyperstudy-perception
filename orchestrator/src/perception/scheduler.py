@@ -211,6 +211,12 @@ class Coordinator:
             if held:
                 raise LeaseHeld(f"run {run_id} is still held by the process that was running it (its lease on "
                                 f"{held[0]['node_id']} runs {held[0]['lease_expires'] - time.time():.0f} s more): try again then")
+            # nor while its loop is still going with nothing of the run held at the moment (steps waiting to be tried
+            # again, or for GPU memory): a cancel does not wait for the loop to see it (review of #67)
+            loop = db.execute("SELECT coordinator, coordinator_expires FROM runs WHERE id=?", (run_id,)).fetchone()
+            if loop["coordinator"] not in (None, self.owner) and (loop["coordinator_expires"] or 0) > time.time():
+                raise LeaseHeld(f"run {run_id} is still held by the process that was running it (for "
+                                f"{loop['coordinator_expires'] - time.time():.0f} s more, unless it ends sooner): try again then")
             if db.execute("UPDATE runs SET status='running', finished_at=NULL WHERE id=? AND status IN ('failed','canceled')",
                           (run_id,)).rowcount == 0:
                 status = db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()["status"]
@@ -274,8 +280,17 @@ class Coordinator:
     # --- the loop -------------------------------------------------------------------------------------------
 
     async def run(self, run_id: str) -> str:
+        """Run RUN to its end. While this loop goes the run says it is this coordinator's (runs.coordinator, renewed
+        with its tasks' leases), and no longer once it has ended, however it ended."""
         graph = self.graph_of(run_id)
         self._recover(run_id, graph)
+        try:
+            return await self._loop(run_id, graph)
+        finally:
+            self.store.db.execute("UPDATE runs SET coordinator=NULL, coordinator_expires=NULL WHERE id=? AND coordinator=?",
+                                  (run_id, self.owner))
+
+    async def _loop(self, run_id: str, graph: Graph) -> str:
         last_heartbeat = 0.0
         while True:
             if self._canceled(run_id):
@@ -294,6 +309,8 @@ class Coordinator:
             if time.time() - last_heartbeat > self.lease_s / 3:
                 self.store.db.execute("UPDATE tasks SET lease_expires=? WHERE run_id=? AND lease_owner=? AND state='running'",
                                       (time.time() + self.lease_s, run_id, self.owner))
+                self.store.db.execute("UPDATE runs SET coordinator=?, coordinator_expires=? WHERE id=?",
+                                      (self.owner, time.time() + self.lease_s, run_id))
                 last_heartbeat = time.time()
             if all(t["state"] in TERMINAL for t in tasks.values()):
                 if self._canceled(run_id):   # canceled since the top of this pass

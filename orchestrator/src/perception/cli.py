@@ -399,12 +399,12 @@ def cmd_continue(args):
     coord = coordinator(args)
     if not known_run(args, coord.store):
         return 1
-    if args.allow_uploads:
-        coord.allow_uploads(args.run_id)
     after = last_event(coord.store, args.run_id)
     from .scheduler import LeaseHeld
     try:
         coord.carry_on(args.run_id)
+        if args.allow_uploads:   # only for a run this carries on: one refused (still running elsewhere) is as it was
+            coord.allow_uploads(args.run_id)
     except GraphError as e:   # a step's node is gone or changed since: the run's graph no longer compiles here
         return graph_error(args, e)
     except (ValueError, LeaseHeld) as e:

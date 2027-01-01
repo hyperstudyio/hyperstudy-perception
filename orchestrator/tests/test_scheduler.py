@@ -467,6 +467,57 @@ def test_a_run_canceled_from_another_process_ends_canceled_not_failed(tmp_path, 
     assert "run.canceled" in kinds and "run.failed" not in kinds
 
 
+def test_a_canceled_run_is_not_carried_on_while_the_loop_that_had_it_still_goes(tmp_path, rec):
+    """Review of #67: a cancel does not wait for the coordinator to see it, and a loop with nothing running (its step
+    waiting to be tried again) holds no task's lease: a continue then would set the run going beside it, and both
+    could start the same step. The run says whose loop has it until that loop ends; and a loop that stops for a cancel
+    leaves nothing of the run leased."""
+    from perception.scheduler import LeaseHeld
+    coord = Coordinator(Store(tmp_path / "store"), Registry.load(NODES), [OneGpu()], lease_s=30, tick_s=0.02, backoff_s=60)
+    run_id = start(coord, graph_doc(tmp_path, [work("a", record_dir=rec, fail="transient", fail_until=1)]))
+    other = coordinator(tmp_path)
+
+    async def go():
+        running = asyncio.create_task(coord.run(run_id))
+        deadline = time.time() + 20
+        while not coord._tasks(run_id)["a"]["not_before"]:        # failed once: waiting a minute to be tried again
+            assert time.time() < deadline, "the node never failed"
+            await asyncio.sleep(0.02)
+        assert not [t for t in coord._tasks(run_id).values() if t["lease_owner"]]   # nothing of the run is leased
+        other.cancel(run_id)                                      # another process, which does not wait for the loop
+        with pytest.raises(LeaseHeld, match="still held"):
+            other.carry_on(run_id)                                # the loop has not looked yet: not beside it
+        assert other.store.db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()[0] == "canceled"
+        return await running
+
+    assert asyncio.run(go()) == "canceled"
+    row = other.store.db.execute("SELECT coordinator, coordinator_expires FROM runs WHERE id=?", (run_id,)).fetchone()
+    assert tuple(row) == (None, None)                             # its loop ended: the run is no one's
+    assert other.carry_on(run_id) == ["a"]
+    assert asyncio.run(other.run(run_id)) == "succeeded"
+
+
+def test_a_loop_that_stops_for_a_cancel_leaves_nothing_of_the_run_leased(tmp_path, rec):
+    """Review of #67: the coordinator's own leases went with the cancel only in a test that cleared them by hand."""
+    coord = coordinator(tmp_path)
+    run_id = start(coord, graph_doc(tmp_path, [work("a", record_dir=rec, sleep=30)]))
+
+    async def go():
+        running = asyncio.create_task(coord.run(run_id))
+        deadline = time.time() + 20
+        while coord._tasks(run_id)["a"]["state"] != "running":
+            assert time.time() < deadline, "the node never started"
+            await asyncio.sleep(0.02)
+        assert coord._tasks(run_id)["a"]["lease_owner"] == coord.owner
+        coordinator(tmp_path).cancel(run_id)
+        return await running
+
+    assert asyncio.run(go()) == "canceled"
+    a = coord._tasks(run_id)["a"]
+    assert (a["lease_owner"], a["lease_expires"]) == (None, None)
+    assert coordinator(tmp_path).carry_on(run_id) == ["a"]        # at once: no lease to wait out
+
+
 def test_a_cancel_after_the_last_look_for_one_is_not_overwritten_by_the_runs_end(tmp_path, rec, monkeypatch):
     """Another process (`perception cancel`, a host's `remote cancel`) cancels the run after its coordinator last looked
     for a cancel, as every task has ended: the run stays canceled, as the cancel answered, not succeeded or failed."""
