@@ -236,7 +236,7 @@ class Coordinator:
                 from . import remote_run
                 if remote_run.stands(self.store, by):
                     raise ValueError(remote_run.carried_on_already(run_id, by))
-                db.execute("UPDATE runs SET continued_by=NULL WHERE id=?", (run_id,))   # that run was lost: this one is as it was
+                remote_run.release_lost(self.store, db, run_id, by)   # that run was lost: what it was given counts as spent
             # (continued_here: from here the run is this store's own, whatever a host it came from says of it:
             # remote_run.import_run leaves it as it is)
             if db.execute("UPDATE runs SET status='running', finished_at=NULL, continued_here=1 WHERE id=? AND status IN ('failed','canceled')",
@@ -267,6 +267,8 @@ class Coordinator:
             from . import remote_run
             if remote_run.stands(self.store, by["continued_by"]):
                 raise ValueError(remote_run.carried_on_already(run_id, by["continued_by"]))
+            with self.store.tx() as db:
+                remote_run.release_lost(self.store, db, run_id, by["continued_by"])
         if not use_cache:
             # run whatever the cache holds: and whatever replies its earlier attempts (here, or on a host the run came
             # back from) kept, which would answer its calls as the cache would its whole (review of #66)

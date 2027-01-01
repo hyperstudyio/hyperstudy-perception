@@ -510,6 +510,21 @@ def test_a_run_is_carried_on_once(tmp_path, lab, capsys):
         assert not remote_run.stands(mac, run)
         code, out = perception(capsys, "continue", first, "--dry-run")
         assert "continued_by" not in of(out, "plan")[0]
+    # and what the lost run was given counts as spent: what it spent there is not known here
+    spent = lambda: mac.db.execute("SELECT spent_usd, continued_by FROM runs WHERE id=?", (first,)).fetchone()[:]
+    before = spent()
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads", "--dry-run")
+    assert spent() == before                                   # a dry run charges nothing
+    path.write_text(json.dumps({**had, "lost": True, "graph_doc": {**had["graph_doc"], "policy": {**had["graph_doc"]["policy"], "max_cost_usd": 2.5}},
+                                "pod": {"deleted": True, "cost_usd": 0.25}}))
+    with mac.tx() as db:
+        remote_run.release_lost(mac, db, first, run)
+    assert spent() == (pytest.approx(before[0] + 2.75), None)
+    assert [e["message"] for e in mac.events(first) if e["kind"] == "run.charged"] == [f"run {run}, which carried this one on, was lost: the $2.75 it was given counts as spent"]
+    with mac.tx() as db:
+        remote_run.release_lost(mac, db, first, run)           # once
+        db.execute("UPDATE runs SET spent_usd=?, continued_by=? WHERE id=?", (before[0], run, first))
+    assert spent() == before
     path.write_text(json.dumps(had))
     # the run that carried it on is the one to continue: fetched, and finished here
     code, out = perception(capsys, "remote", "fetch", "lab", run)

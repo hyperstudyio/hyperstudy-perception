@@ -501,6 +501,9 @@ def cmd_continue(args):
                 raise ValueError(f"run {args.run_id} is being started on {there}")
             coord.carry_on(args.run_id)
             _pod_reservation_released(coord.store, args.run_id)
+            if args.max_cost_usd is not None:   # the run's cap from here, the user's to give (what it has spent counts)
+                with coord.store.tx() as db:
+                    db.execute("UPDATE runs SET max_cost_usd=? WHERE id=?", (args.max_cost_usd, args.run_id))
         if args.allow_uploads:   # only for a run this carries on: one refused (still running elsewhere) is as it was
             coord.allow_uploads(args.run_id)
     except GraphError as e:   # a step's node is gone or changed since: the run's graph no longer compiles here
@@ -953,13 +956,21 @@ def minutes(text: str) -> float:
     return value
 
 
-def _graph_to_continue(run_id: str, reg: Registry, max_cost: float | None):
+def _graph_to_continue(run_id: str, reg: Registry, max_cost: float | None, charge: bool = True):
     """The graph a run of this store's had, for a run that carries it on elsewhere: its steps, settings and inputs as
     they were, no step's place (each was a place of the machine it ran on; the host picks its own), and the cap given,
     or what the run had left of its own."""
-    row = Store(home()).db.execute("SELECT graph, graph_path, max_cost_usd, spent_usd FROM runs WHERE id=?", (run_id,)).fetchone()
-    if row is None:
+    store = Store(home())
+    by = store.db.execute("SELECT continued_by FROM runs WHERE id=?", (run_id,)).fetchone()
+    if by is None:
         raise KeyError(f"this machine's store has no run {run_id}")
+    from . import remote_run
+    if charge and by["continued_by"] and not remote_run.stands(store, by["continued_by"]):
+        # the run that carried it on was lost: what that one was given counts as spent, before what is left is read
+        # (not by a dry run, which changes nothing: its plan is of the run as it stands)
+        with store.tx() as db:
+            remote_run.release_lost(store, db, run_id, by["continued_by"])
+    row = store.db.execute("SELECT graph, graph_path, max_cost_usd, spent_usd FROM runs WHERE id=?", (run_id,)).fetchone()
     if why := _pod_not_deleted(run_id):
         raise KeyError(why)
     # what it has left is what its API steps had left: never a deleted pod's unused reservation (_pod_reservation_released)
@@ -1056,7 +1067,7 @@ def _cmd_remote(args):
             finished = {}
             try:
                 if continues:
-                    graph, doc = _graph_to_continue(continues, reg, args.max_cost_usd)
+                    graph, doc = _graph_to_continue(continues, reg, args.max_cost_usd, charge=not args.dry_run)
                     finished = remote_run.finished_steps(Store(home()), continues, graph, reg)
                     if len(finished) == len(graph.nodes):
                         return problem(f"run {continues} finished every step: nothing to continue")
@@ -1594,6 +1605,7 @@ def main(argv: list[str] | None = None) -> int:
     co.add_argument("run_id")
     co.add_argument("--allow-uploads", action="store_true", help="let the run's nodes send data off this machine from now on")
     co.add_argument("--dry-run", action="store_true", help="print the plan of the run's graph, its finished steps marked done, and do nothing")
+    co.add_argument("--max-cost-usd", type=float, help="the run's cap from here, in place of the one it had (what it has spent counts against it)")
     co.add_argument("--not-fetched", action="store_true",
                     help="carry it on as this store has it, though it was started on its host since it was last fetched: for a host "
                          "that is gone for good (a run still going there would go on beside this one, under the same cap)")

@@ -477,6 +477,8 @@ def carried_on_by(store: Store, run_from: str, run: str) -> None:
             raise RemoteError(carried_on_already(run_from, row["continued_by"]))
         if row["status"] == "running":
             raise RemoteError(f"run {run_from} is still running here")
+        if row["continued_by"] not in (None, run):   # (charged already, where what it has left was read: cli.cmd_remote)
+            release_lost(store, db, run_from, row["continued_by"])
         db.execute("UPDATE runs SET continued_by=? WHERE id=?", (run, run_from))
 
 
@@ -493,6 +495,26 @@ def stands(store: Store, by: str) -> bool:
     except (OSError, ValueError):
         return False
     return bool(had.get("start_sent")) and not (had.get("pod") or {}).get("deleted") and not had.get("lost")
+
+
+def release_lost(store: Store, db, run_from: str, by: str) -> None:
+    """The run that carried RUN_FROM on is lost (stands): RUN_FROM can be carried on again, and what the lost run was
+    given counts as spent. What it spent there is not known here (it was never fetched), so all its API steps were
+    given is taken as spent, with what its pod cost: carried on again with the same amount left, the two runs
+    together could spend past the cap (review of #68). One whose start was never sent was given nothing. More
+    money for the run is the user's to give (--max-cost-usd). `db`: the transaction this is decided in."""
+    try:
+        had = json.loads(record(by).read_text())
+    except (OSError, ValueError):
+        had = {}
+    given = 0.0
+    if had.get("start_sent"):
+        api = ((had.get("graph_doc") or {}).get("policy") or {}).get("max_cost_usd")
+        pod = (had.get("pod") or {}).get("cost_usd")
+        given = sum(x for x in (api, pod) if type(x) in (int, float) and x > 0)
+    if db.execute("UPDATE runs SET continued_by=NULL, spent_usd=spent_usd+? WHERE id=? AND continued_by=?",
+                  (given, run_from, by)).rowcount:
+        store.event(run_from, None, "run.charged", f"run {by}, which carried this one on, was lost: the ${given:.2f} it was given counts as spent")
 
 
 def carried_on_already(run_from: str, by: str) -> str:
