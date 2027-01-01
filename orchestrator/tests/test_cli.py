@@ -103,6 +103,45 @@ def test_a_rerun_streams_only_its_own_events_not_the_runs_history(home, capsys):
     assert kinds[0] == "run.rerun" and kinds.count("run.succeeded") == 1 and kinds.count("task.succeeded") == 1
 
 
+def test_a_run_that_stopped_short_is_carried_on_from_where_it_stopped(home, capsys):
+    """`continue RUN`: the steps that finished keep their results, and every other (the one that failed, those
+    canceled after it, those never started) runs. Nothing to continue in a run that finished."""
+    g = graph(home, [work("a", home), work("b", home, a="$nodes.a.out", fail="input", fail_until=1),
+                     work("c", home, a="$nodes.b.out"), work("d", home, a="$nodes.c.out")])
+    assert cli("run", str(g)) == 1
+    out = lines(capsys)
+    run = out[0]["run"]
+    assert out[-1] == {"v": 1, "type": "run.finished", "run": run, "status": "failed"}
+    assert cli("continue", run) == 0
+    out = lines(capsys)
+    events = [(e["node"], e["kind"]) for e in out if e["type"] == "event"]
+    assert events[0] == (None, "run.continued") and out[-1]["status"] == "succeeded"
+    assert [n for n, k in events if k == "task.started"] == ["b", "c", "d"]          # a's result is kept: it ran once
+    assert len(list((home / "rec").glob("a-*.end"))) == 1
+    assert cli("status", run) == 0
+    [status] = lines(capsys)
+    assert {t["node"]: t["state"] for t in status["tasks"]} == dict.fromkeys("abcd", "succeeded")
+    assert cli("continue", run) == 1
+    [e] = lines(capsys)
+    assert e["type"] == "error" and "nothing to continue" in e["problems"][0]
+    assert cli("continue", "no-such-run") == 1
+    assert lines(capsys)[0]["type"] == "error"
+
+
+def test_a_canceled_run_is_carried_on_too(home, capsys):
+    from perception.store import Store
+    g = graph(home, [work("a", home), work("b", home, a="$nodes.a.out", fail="input", fail_until=1)])
+    assert cli("run", str(g)) == 1
+    run = lines(capsys)[0]["run"]
+    db = Store(home / "home").db                      # as a cancel leaves it: the run and what had not finished
+    db.execute("UPDATE runs SET status='canceled' WHERE id=?", (run,))
+    db.execute("UPDATE tasks SET state='canceled' WHERE run_id=? AND node_id='b'", (run,))
+    db.commit()
+    assert cli("continue", run) == 0
+    out = lines(capsys)
+    assert out[-1]["status"] == "succeeded" and [e["node"] for e in out if e["type"] == "event" and e["kind"] == "task.started"] == ["b"]
+
+
 def test_every_command_speaks_json(home, capsys):
     g = graph(home, [work("a", home)])
     assert cli("graph", "validate", str(g)) == 0

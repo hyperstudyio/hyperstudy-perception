@@ -193,6 +193,29 @@ class Coordinator:
         graph.source = Path(row["graph_path"]) if row["graph_path"] else None
         return graph
 
+    def carry_on(self, run_id: str) -> list[str]:
+        """A run that failed or was canceled, set to go on from where it stopped: every step that did not finish is
+        pending again (one that failed, one canceled, one that never started), and every step that finished keeps its
+        result, wherever it ran (a run imported from a host or a pod is carried on here from the host's results). The
+        run keeps its cap and what it has spent. Returns the steps set to run; ValueError for a run that has not
+        stopped short."""
+        row = self.store.db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"no run {run_id}")
+        if row["status"] not in ("failed", "canceled"):
+            raise ValueError(f"run {run_id} {'is still running' if row['status'] == 'running' else 'finished'}: nothing to continue")
+        self.graph_of(run_id)   # its graph still compiles here (a KeyError or GraphError says why not)
+        with self.store.tx() as db:
+            left = [t["node_id"] for t in db.execute(
+                "SELECT node_id FROM tasks WHERE run_id=? AND state NOT IN ('succeeded','cached') ORDER BY node_id", (run_id,))]
+            db.execute("""UPDATE tasks SET state='pending', first_attempt=attempt+1, cache_key=NULL, runner=NULL, lease_owner=NULL,
+                          lease_expires=NULL, handle=NULL, not_before=NULL, started_at=NULL, finished_at=NULL,
+                          error_code=NULL, error=NULL, cost_usd=0, usage=NULL, outputs=NULL, skip_cache=0
+                          WHERE run_id=? AND state NOT IN ('succeeded','cached')""", (run_id,))
+            db.execute("UPDATE runs SET status='running', finished_at=NULL WHERE id=?", (run_id,))
+        self.store.event(run_id, None, "run.continued", ", ".join(left))
+        return left
+
     def rerun(self, run_id: str, from_node: str, use_cache: bool = True):
         """Reset `from_node` and everything downstream of it. Without the cache (`use_cache=False`) only `from_node`
         is forced to run: downstream nodes run again only if its new outputs differ, and otherwise come from the

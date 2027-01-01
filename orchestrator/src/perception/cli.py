@@ -394,6 +394,25 @@ def cmd_resume(args):
     return _run(coord, args.run_id, args.json, after=last_event(coord.store, args.run_id))
 
 
+def cmd_continue(args):
+    """A run that failed or was canceled, carried on here: the steps that finished keep their results, the rest run."""
+    coord = coordinator(args)
+    if not known_run(args, coord.store):
+        return 1
+    if args.allow_uploads:
+        coord.allow_uploads(args.run_id)
+    after = last_event(coord.store, args.run_id)
+    try:
+        coord.carry_on(args.run_id)
+    except ValueError as e:
+        if args.json:
+            emit("error", problems=[str(e)])
+        else:
+            print(f"perception continue: {e}", file=sys.stderr)
+        return 1
+    return _run(coord, args.run_id, args.json, after=after)
+
+
 def cmd_rerun(args):
     coord = coordinator(args)
     if args.allow_uploads:
@@ -1391,6 +1410,10 @@ def main(argv: list[str] | None = None) -> int:
     lg.add_argument("--follow", action="store_true")
     lg.add_argument("--node")
     lg.set_defaults(fn=cmd_logs)
+    co = sub.add_parser("continue", help="carry on a run that failed or was canceled: finished steps keep their results")
+    co.add_argument("run_id")
+    co.add_argument("--allow-uploads", action="store_true", help="let the run's nodes send data off this machine from now on")
+    co.set_defaults(fn=cmd_continue)
     rr = sub.add_parser("rerun")
     rr.add_argument("run_id")
     rr.add_argument("--from", dest="from_node", required=True)
