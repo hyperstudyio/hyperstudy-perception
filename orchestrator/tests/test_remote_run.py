@@ -354,6 +354,25 @@ def test_a_host_refuses_steps_given_as_done_that_are_not_the_runs(tmp_path, monk
         [f"kept-from/lab/r/c/{hex64}", f"kept/r/b/{hex64}"]
 
 
+def test_a_run_given_steps_as_done_exists_with_them_done_or_not_at_all(tmp_path):
+    """Review of #68: the host made the run, every step pending, and marked the given steps done afterwards: a start
+    that stopped in between left a run that, resumed, ran them again (without their keys) and could never be imported.
+    The run is made with its given steps done, in the one transaction."""
+    reg = Registry.load(NODES)
+    coord = Coordinator(Store(tmp_path / "store"), reg, [SelfBackend()])
+    doc = json.loads(graph_file(tmp_path, [work("a"), work("b", "$nodes.a.out")]).read_text())
+    graph = compile_graph(doc, reg)
+    out = {"out": {"hash": "ab" * 32, "shape": "file", "type": "json.v1", "filename": "out.json"}}
+    with pytest.raises(TypeError):   # a given step that cannot be recorded: no run is left behind, half made
+        coord.create_run(graph, doc, run_id="20270101-000000-aaaaaa", given={"a": {"outputs": object(), "usage": {}, "runner": "x"}})
+    assert coord.store.db.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
+    assert coord.store.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+    run = coord.create_run(graph, doc, run_id="20270101-000000-aaaaaa", given={"a": {"outputs": out, "usage": {}, "runner": "lab:cuda"}})
+    tasks = {t["node_id"]: t for t in coord.store.db.execute("SELECT * FROM tasks WHERE run_id=?", (run,))}
+    assert (tasks["a"]["state"], json.loads(tasks["a"]["outputs"]), tasks["b"]["state"]) == ("succeeded", out, "pending")
+    assert [(e["node_id"], e["kind"]) for e in coord.store.events(run)] == [(None, "run.created"), ("a", "task.given")]
+
+
 def test_a_result_file_with_a_name_no_step_gives_is_not_imported_and_no_name_is_run_as_a_command(tmp_path, lab, capsys, monkeypatch):
     """Security review of `remote continue`: a result's file name is the host's word, and went into the command that
     checks an object sent on to another host. A name that is not one a step gives its output is refused at import; and

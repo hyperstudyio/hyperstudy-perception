@@ -708,7 +708,6 @@ def _start(spec: dict, keys: dict, run: str, nodes: list[str], folder: Path) -> 
     if not row:
         from .cli import plan_json
         from .plan import plan as make_plan
-        from .store import dumps
         coord = Coordinator(store, reg, backends(), keys)
         seeds = seeded(spec, graph, store)   # a run carried on here: the steps it is given as done
         p = make_plan(coord, graph, allow_downloads=bool(spec.get("allow_downloads")),
@@ -718,14 +717,11 @@ def _start(spec: dict, keys: dict, run: str, nodes: list[str], folder: Path) -> 
         if problems := plan_problems(p, [n for n in p.nodes if n.id not in seeds]):
             print(json.dumps({"ok": False, "plan": plan_json(p), "problems": problems}), flush=True)
             return 1, False
-        coord.create_run(graph, doc, allow_uploads=bool(spec.get("allow_uploads")), run_id=run)
+        # everything the run is given is checked and filed before the run exists, and the run exists with its given
+        # steps done (review of #68): a start that stops short leaves no run, or a whole one, for the same start asked
+        # again (--run-id) to make or resume. Replies filed for a run that was never made go with the next prune
         given_replies(spec, graph, seeds, store, run)
-        with store.tx() as db:
-            for node_id, seed in seeds.items():
-                db.execute("UPDATE tasks SET state='succeeded', outputs=?, usage=?, runner=?, finished_at=? WHERE run_id=? AND node_id=?",
-                           (dumps(seed["outputs"]), dumps(seed["usage"]), seed["runner"], time.time(), run, node_id))
-        for node_id in seeds:
-            store.event(run, node_id, "task.given", "done in the run this one carries on")
+        coord.create_run(graph, doc, allow_uploads=bool(spec.get("allow_uploads")), run_id=run, given=seeds)
     from .hosts import KEEP_DAYS
     keep_s, min_free = spec.get("keep_s", KEEP_DAYS * 86400), spec.get("min_free_gb")
     retention = ["--keep-s", str(float(keep_s))] + (["--min-free-gb", str(float(min_free))] if min_free is not None else []) \

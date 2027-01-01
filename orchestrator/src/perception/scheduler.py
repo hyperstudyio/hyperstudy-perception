@@ -165,10 +165,14 @@ class Coordinator:
 
     # --- runs -----------------------------------------------------------------------------------------------
 
-    def create_run(self, graph: Graph, graph_doc: dict, allow_uploads: bool = False, run_id: str | None = None) -> str:
+    def create_run(self, graph: Graph, graph_doc: dict, allow_uploads: bool = False, run_id: str | None = None,
+                   given: dict | None = None) -> str:
         """A run of `graph`. `allow_uploads`: its nodes may send data off the machine (within the graph's
         policy.allow_upload); without it a node that would is failed before it starts, whenever it comes to run.
-        `run_id`: one chosen elsewhere (new_run_id), for a run another machine started here (remote_coordinator)."""
+        `run_id`: one chosen elsewhere (new_run_id), for a run another machine started here (remote_coordinator).
+        `given`: steps the run is given as done (a run carried on here, remote_coordinator.seeded): node ->
+        {outputs, usage, runner}. They are done from the moment the run exists, in the one transaction: a run whose
+        start stopped short and is resumed never has one of them to run."""
         run_id = run_id or new_run_id()
         inputs = {name: self._graph_input(graph, name).to_json() for name in graph.spec.inputs}
         with self.store.tx() as db:
@@ -177,7 +181,12 @@ class Coordinator:
                         dumps(inputs), "running", time.time(), graph.spec.policy.max_cost_usd, int(allow_uploads)))
             for node_id in graph.nodes:
                 db.execute("INSERT INTO tasks (run_id, node_id, state) VALUES (?,?,?)", (run_id, node_id, "pending"))
+            for node_id, seed in (given or {}).items():
+                db.execute("UPDATE tasks SET state='succeeded', outputs=?, usage=?, runner=?, finished_at=? WHERE run_id=? AND node_id=?",
+                           (dumps(seed["outputs"]), dumps(seed["usage"]), seed["runner"], time.time(), run_id, node_id))
         self.store.event(run_id, None, "run.created", f"{len(graph.nodes)} nodes")
+        for node_id in given or {}:
+            self.store.event(run_id, node_id, "task.given", "done in the run this one carries on")
         return run_id
 
     def allow_uploads(self, run_id: str):
