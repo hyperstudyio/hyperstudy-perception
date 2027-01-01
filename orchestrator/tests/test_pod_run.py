@@ -249,6 +249,39 @@ def test_a_run_that_failed_on_its_pod_is_carried_on_on_a_new_one(tmp_path, runpo
     assert plan["pod"]["run_max_cost_usd"] < 5
 
 
+def test_a_step_given_as_done_decides_nothing_of_the_new_pod(tmp_path, runpod, monkeypatch):
+    """Review of #68: the pod's checks counted every step of the graph. An API step that had finished (and been paid
+    for) was estimated against what the run had left, so the start was refused until the cap was raised by a step that
+    would not run; and a finished step's GPU memory ruled GPUs out."""
+    from types import SimpleNamespace
+    from perception import cli
+    from perception.ir import compile_graph
+    from perception.manifests import Registry
+    from test_remote_run import NODES
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"x")
+    doc = {"schema_version": 1, "pipeline": "t", "inputs": {"video": {"type": "video.v1", "uri": str(video)}},
+           "policy": {"placement": "hybrid", "privacy": "local-preferred", "allow_upload": ["video", "frames"], "max_cost_usd": 3},
+           "nodes": [{"id": "shots", "uses": "test.layer@1.0.0", "inputs": {"video": "$inputs.video"}},
+                     {"id": "captions", "uses": "test.refine@1.0.0", "inputs": {"shots": "$nodes.shots.shots"}, "config": {"model": "dear"}}]}
+    args = SimpleNamespace(linger_min=30, nodes=[str(NODES)])
+    graph = compile_graph(doc, Registry.load(NODES))
+    object.__setattr__(graph.nodes["captions"].manifest, "service", "Test API")   # as a step a hosted API does the work of
+    monkeypatch.setattr(pod_run, "unknown_units_usd", lambda cost, config, video_s: 20.0)   # its shots cannot be counted yet
+    whole, rp = cli._pod_plan(args, graph, doc, rp := {"problems": []})[0], rp
+    assert whole["api_usd"] >= 20 and any("API steps estimated" in p for p in rp["problems"])
+    left, rp = cli._pod_plan(args, graph, doc, rp := {"problems": []}, done={"captions"})[0], rp
+    assert left["api_usd"] == 0 and not any("API steps estimated" in p for p in rp["problems"]), rp
+    # and its GPU memory: more than any pod's card has, in a step that will not run there
+    runner = graph.nodes["captions"].manifest.runners[0]
+    object.__setattr__(runner, "accelerator", "cuda")
+    object.__setattr__(runner, "minimum_vram_gb", 500)
+    cli._pod_plan(args, graph, doc, rp := {"problems": []})
+    assert any("needs a GPU with 500 GB" in p for p in rp["problems"]), rp
+    cli._pod_plan(args, graph, doc, rp := {"problems": []}, done={"captions"})
+    assert not any("needs a GPU" in p for p in rp["problems"]), rp
+
+
 def test_the_imported_run_keeps_the_cap_it_was_given(tmp_path, runpod, capsys):
     """Review of #53: its spend here includes the pod, so its cap here is the run's own, not the one the coordinator
     there had (that less the reservation)."""

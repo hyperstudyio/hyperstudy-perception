@@ -983,7 +983,7 @@ def cmd_remote(args):
                 if gone.get("launch_failed") and not gone.get("deleted"):
                     return problem(f"run {run_id}'s pod failed to start and was not deleted: `perception remote cancel "
                                    f"runpod {run_id}` deletes it")
-                rp["pod"], doc = _pod_plan(args, graph, doc, rp)
+                rp["pod"], doc = _pod_plan(args, graph, doc, rp, done=set(finished))
                 secrets = {k: v for k, v in secrets.items() if k not in pod_run.NEVER_SENT}
             if Store(home()).db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone() and not remote_run.record(run_id).exists():
                 # one of this store's own runs (review of #46): it would run there, spend, and never be imported
@@ -1122,10 +1122,14 @@ def cmd_remote(args):
     return 1
 
 
-def _pod_plan(args, graph, doc: dict, rp: dict) -> tuple[dict, dict]:
+def _pod_plan(args, graph, doc: dict, rp: dict, done=()) -> tuple[dict, dict]:
     """A run on a pod made for it (pod_run.py): how long the pod may exist, what that reserves, and what is left of the
     run's max_cost_usd for its API steps, which is the cap the coordinator there gets (the graph it is sent). A problem in
-    `rp` when what is left would not cover their estimate, or RunPod cannot be used."""
+    `rp` when what is left would not cover their estimate, or RunPod cannot be used. `done`: steps the run is given as
+    done (a run carried on there): they do not run, so their GPU memory, their keys and their API estimates decide
+    nothing (review of #68). The pod's time is still the whole video's: its deadline is a limit, and it is billed
+    for what it uses."""
+    left = [n for n in graph.nodes.values() if n.id not in done]
     import math
     from . import pod_run
     from .backends.cloud import video_seconds
@@ -1136,13 +1140,13 @@ def _pod_plan(args, graph, doc: dict, rp: dict) -> tuple[dict, dict]:
     linger_s = float(args.linger_min) * 60
     deadline = pod_run.deadline_s(video_s, linger_s)
     # GPUs with the memory every CUDA step needs: one that needs more than its card would have no CUDA place there
-    vram = max((r.minimum_vram_gb for n in graph.nodes.values() for r in n.manifest.runners if r.accelerator == "cuda"), default=0)
+    vram = max((r.minimum_vram_gb for n in left for r in n.manifest.runners if r.accelerator == "cuda"), default=0)
     gpus = pod_run.gpus_for(vram)
     if not gpus:
         rp["problems"].append(f"a step needs a GPU with {vram:g} GB, more than any RunPod GPU a whole run's pod may get")
         gpus = pod_run.GPUS
     reserved = pod_run.reservation_usd(deadline, gpus)
-    for node in graph.nodes.values():   # withheld from a pod: refused now, not a step started without it (review of #53)
+    for node in left:   # withheld from a pod: refused now, not a step started without it (review of #53)
         for key in (*node.manifest.secrets, *node.manifest.download_secrets):
             if key in pod_run.NEVER_SENT:
                 rp["problems"].append(f"{node.id} needs {key}, which is never sent to a pod (a key to an account)")
@@ -1150,7 +1154,7 @@ def _pod_plan(args, graph, doc: dict, rp: dict) -> tuple[dict, dict]:
                      allow_downloads=True, allow_uploads=True)
     api_usd = 0.0
     for n in here.nodes:
-        if not n.service:
+        if not n.service or n.id in done:
             continue
         node = graph.nodes[n.id]
         # units the plan cannot count yet (a fresh run's shots, utterances): from the video's length (review of #53)
