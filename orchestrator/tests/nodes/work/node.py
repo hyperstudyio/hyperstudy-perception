@@ -25,6 +25,13 @@ with Node() as node:
     for name in sorted(node.request["inputs"]):
         p = node.input(name)
         total += json.loads(p.read_text())["value"] if p.suffix == ".json" else 0
+    if c.get("ask"):   # test.work alone has it (the other manifests share this file)
+        reply = node.kept({"ask": c["ask"]}, ["value"])
+        (record / f"{node.request['node']}-{node.request['attempt']}.asked").write_text(json.dumps(reply is None))
+        if reply is None:
+            reply = {"value": 100}
+            node.keep({"ask": c["ask"]}, reply)
+        total += reply["value"]
     time.sleep(c["sleep"])
     failing = node.request["attempt"] <= c["fail_until"]
     if failing and c["fail"] == "crash":

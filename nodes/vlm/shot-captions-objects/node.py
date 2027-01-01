@@ -48,7 +48,7 @@ with Node() as node:
     if names:   # the class call is Haiku's, whichever model captions
         node.model(HAIKU, licence_mode="api-terms", licence="Anthropic API terms")
     try:
-        classes = check_classes(names, Haiku(node.secret("ANTHROPIC_API_KEY"), spend).name_classes(names)) if names else {}
+        classes = check_classes(names, Haiku(node.secret("ANTHROPIC_API_KEY"), spend, node).name_classes(names)) if names else {}
     except ValueError as e:
         raise NodeError("internal", str(e)) from None
     node.write_json("vocabulary", "vocabulary.json",

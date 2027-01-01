@@ -12,6 +12,7 @@ with raw.captions; the prosody node's side files stay the layer's (its raw point
 
 import base64
 import io
+import hashlib
 import threading
 import time
 import wave
@@ -81,12 +82,14 @@ with Node() as node:
         i, j = u["samples"]
         text = sc.prompt(units, k)
 
+        asks = dict(model=sc.GPT_MODEL, modalities=["text"],
+                    tools=[{"type": "function", "function": {"name": "record_style", "description": "Record how the target is said",
+                                                             "parameters": sc.CAPTION_SCHEMA, "strict": True}}],
+                    tool_choice={"type": "function", "function": {"name": "record_style"}})
+
         def ask():
             r = call(lambda: client.chat.completions.create(
-                model=sc.GPT_MODEL, modalities=["text"],
-                tools=[{"type": "function", "function": {"name": "record_style", "description": "Record how the target is said",
-                                                         "parameters": sc.CAPTION_SCHEMA, "strict": True}}],
-                tool_choice={"type": "function", "function": {"name": "record_style"}},
+                **asks,
                 messages=[{"role": "system", "content": sc.GPT_INSTRUCTIONS},
                           {"role": "user", "content": [{"type": "text", "text": text},
                                                        {"type": "input_audio", "input_audio": {"data": wav_b64(pcm[2 * i:2 * j]), "format": "wav"}}]}]))
@@ -97,13 +100,33 @@ with Node() as node:
             arguments = choice.message.tool_calls[0].function.arguments if choice.message.tool_calls else None
             return arguments, usage, {"model": r.model, "finish_reason": choice.finish_reason, "arguments": arguments,
                                       "usage": r.usage.model_dump(mode="json")}
-        got = sc.caption_attempt(ask)
-        return {**got, "prompt": text, "ask": ask, "asked_again": []}
+        # what the reply answers: kept once it is the schema's, so an attempt after a failure elsewhere in the step
+        # does not pay for it again (its usage is what it cost when it was paid for: the layer records that either way)
+        # (everything sent: the request as it goes, its instructions and prompt, and the clip by its hash)
+        sent = {"call": "delivery-caption", **asks, "instructions": sc.GPT_INSTRUCTIONS,
+                "text": text, "audio": hashlib.sha256(pcm[2 * i:2 * j]).hexdigest()}
+        kept = node.kept(sent, ("arguments", "usage", "raw"), lambda r: sc.parse_caption(r["arguments"]))
+
+        def asked():
+            got = sc.caption_attempt(ask)
+            if "rejected" not in got:
+                node.keep(sent, {"arguments": got["arguments"], "usage": got["usage"], "raw": got["raw"]})
+            return got
+        if kept is None:
+            return {**asked(), "prompt": text, "ask": asked, "sent": sent, "asked_again": []}
+        # (with the reply it had first, when it was asked twice: what both calls cost, and why, stay in the layer)
+        got = sc.caption_attempt(lambda: (kept["arguments"], kept["usage"], kept["raw"]))
+        return {**got, "prompt": text, "ask": asked, "sent": sent, "asked_again": kept.get("asked_again") or []}
 
     def tag(description: str) -> dict:
+        asks = dict(model=sc.TAGGER,
+                    response_format={"type": "json_schema", "json_schema": {"name": "tags", "schema": sc.TAG_SCHEMA, "strict": True}})
+        sent = {"call": "delivery-tags", **asks, "instructions": sc.TAGGER_INSTRUCTIONS, "description": description}
+        kept = node.kept(sent, ("content", "usage", "raw"), lambda r: sc.parse_tags(r["content"]))
+        if kept is not None:   # paid for by an earlier attempt
+            return {"tags": sc.parse_tags(kept["content"]), "usage": kept["usage"], "raw": kept["raw"]}
         r = call(lambda: client.chat.completions.create(
-            model=sc.TAGGER,
-            response_format={"type": "json_schema", "json_schema": {"name": "tags", "schema": sc.TAG_SCHEMA, "strict": True}},
+            **asks,
             messages=[{"role": "system", "content": sc.TAGGER_INSTRUCTIONS},
                       {"role": "user", "content": f"Description:\n{description}"}]))
         d = r.usage.prompt_tokens_details
@@ -114,9 +137,9 @@ with Node() as node:
             tags = sc.parse_tags(content)
         except ValueError as e:
             raise NodeError("internal", f"the tagger: {e}") from None
-        return {"tags": tags, "usage": usage,
-                "raw": {"model": r.model, "finish_reason": r.choices[0].finish_reason, "content": content,
-                        "usage": r.usage.model_dump(mode="json")}}
+        raw = {"model": r.model, "finish_reason": r.choices[0].finish_reason, "content": content, "usage": r.usage.model_dump(mode="json")}
+        node.keep(sent, {"content": content, "usage": usage, "raw": raw})
+        return {"tags": tags, "usage": usage, "raw": raw}
 
     t0 = time.time()
     captions = sc.fan_out(caption, range(len(units)))   # on a failure, no further call starts
@@ -135,7 +158,9 @@ with Node() as node:
             raise NodeError("internal", f"{units[k]['id']}: not asked again (the step's reservation would not cover it): "
                                         f"{sc.rejected_text(c['rejected'])}")
         try:
-            captions[k] = {**c, **sc.asked_again(c, sc.caption_attempt(c["ask"]))}
+            captions[k] = c = {**c, **sc.asked_again(c, c["ask"]())}
+            # kept as the two calls it took: a later attempt that uses it records the same cost and the same first reply
+            node.keep(c["sent"], {"arguments": c["arguments"], "usage": c["usage"], "raw": c["raw"], "asked_again": c["asked_again"]})
         except ValueError as e:
             raise NodeError("internal", f"{units[k]['id']}: {e}") from None
         tagged[k] = tag(captions[k]["parsed"]["description"])

@@ -22,6 +22,7 @@ input (the inputs cannot be processed), schema, privacy, licence (terminal). Any
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -109,6 +110,7 @@ class Node:
         self._outputs: dict[str, dict] = {}
         self._models: list[dict] = []
         self._usage: dict = {}
+        self._replies_from: set[str] = set()   # the machines whose kept replies this attempt used (kept)
         self._gpu_limit: float | None = None
         self._t0 = time.time()
 
@@ -131,6 +133,57 @@ class Node:
         if not value:
             raise NodeError("input", f"secret {name} is not set")
         return value
+
+    # --- replies kept between attempts -------------------------------------------------------------------------
+
+    @staticmethod
+    def _kept_name(sent) -> str:
+        return hashlib.sha256(json.dumps(sent, sort_keys=True, separators=(",", ":")).encode()).hexdigest() + ".json"
+
+    @staticmethod
+    def _kept_reply(path: Path):
+        """The reply a kept file holds, or None: never read through a link, and not a reply if it does not parse."""
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            return json.loads(path.read_text())["reply"]
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def kept(self, sent, holds=(), accept=None):
+        """The reply kept for exactly `sent` (JSON: a paid call's whole request, its media as hashes), or None. A step
+        that pays for each of many calls asks this first, so an attempt after a failure pays only for the calls the
+        earlier ones did not finish. `holds`: keys a reply must have (its schema's required ones); one without them is
+        not a reply to this; nor is one `accept` raises ValueError, KeyError or TypeError for. Its own attempts' replies first (the request's keep_dir: every attempt of the run's node
+        has the same one); then those the run's step paid for on another machine, which came back with the run
+        (kept_from). A reply of that machine's is its word: the response names the machine (usage.replies_from), so
+        the coordinator records where the result came from and does not cache it as this machine's own."""
+        name = self._kept_name(sent)
+        places = [(None, self.request.get("keep_dir"))] + [(f.get("host"), f.get("dir")) for f in self.request.get("kept_from") or []]
+        for host, folder in places:
+            reply = self._kept_reply(Path(folder) / name) if folder else None
+            if reply is None or (holds and not (isinstance(reply, dict) and all(k in reply for k in holds))):
+                continue
+            if accept is not None:   # the caller's own check of a reply (it raises): one it refuses was not used, so
+                try:                 # the result is not its machine's word, and the next place is looked in
+                    accept(reply)
+                except (ValueError, KeyError, TypeError):
+                    continue
+            if host:
+                self._replies_from.add(host)   # a set: a step's calls may be made on several threads
+            return reply
+        return None
+
+    def keep(self, sent, reply) -> None:
+        """Keep `reply` (JSON) as the answer to `sent`, as soon as it is paid for. Written beside its place and moved
+        there, so a reply is whole or absent (the calls of one step may be made on several threads)."""
+        if not self.request.get("keep_dir"):
+            return
+        path = Path(self.request["keep_dir"]) / self._kept_name(sent)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}")
+        part.write_text(json.dumps({"reply": reply}, separators=(",", ":")))
+        os.replace(part, path)
 
     # --- outputs ---------------------------------------------------------------------------------------------
 
@@ -256,7 +309,8 @@ class Node:
         self._peak_gpu()
         response = {
             "protocol": PROTOCOL, "ok": error is None, "outputs": self._outputs if error is None else {},
-            "models": self._models, "usage": {"seconds": round(time.time() - self._t0, 3), **self._usage},
+            "models": self._models, "usage": {"seconds": round(time.time() - self._t0, 3), **self._usage,
+                                               **({"replies_from": sorted(self._replies_from)} if self._replies_from else {})},
             "host": {"platform": sys.platform, "machine": platform.machine(), "python": platform.python_version()},
             "error": error,
         }

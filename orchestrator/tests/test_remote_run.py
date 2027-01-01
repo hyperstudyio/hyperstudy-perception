@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -179,6 +180,91 @@ def test_a_run_coordinated_on_a_host_runs_there_detached_and_is_fetched_into_thi
     assert code == 0 and of(out, "status")[0]["tasks"][0]["ran_on"]["place"] == "ssh-lab:cpu"
     code, out = perception(capsys, "artifacts", run_id)
     assert {a["node"]: a["hash"] for a in of(out, "artifacts")[0]["artifacts"]}["b"] == b["hash"]
+
+
+def test_the_replies_a_runs_steps_kept_there_come_back_with_it_even_when_it_failed(tmp_path, lab, capsys):
+    """A step keeps each reply it paid for in its run's folder of the store it runs beside (its request's keep_dir). A
+    run that failed there is imported with them, apart from this store's own (kept-from/HOST), and carried on here its
+    step asks for none again. Its result then says whose replies it holds, and is no cache entry of this machine's.
+    Only a reply's own file is brought: a name that is not one, a link, a folder of another run or of no node of this
+    one stay there."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec),
+                                  work("b", "$nodes.a.out", record_dir=rec, ask="q", fail="input", fail_until=1)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run_id = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    root = host_root(lab) / "coordinator"   # the store its coordinator keeps there
+    [request] = [json.loads(p.read_text()) for p in lab.rglob("request.json") if p.parent.parent.name == "b"]
+    assert request["keep_dir"] == str(root / "kept" / run_id / "b") and request["kept_from"] == []
+    folder = root / "kept" / run_id / "b"
+    [paid] = [p.name for p in folder.iterdir()]
+    assert json.loads((folder / paid).read_text()) == {"reply": {"value": 100}}
+    assert json.loads((Path(rec) / "b-1.asked").read_text()) is True
+    other = "cd" * 32 + ".json"
+    (folder / "notes.json").write_text("{}")
+    (folder / other).symlink_to(folder / paid)
+    for elsewhere in (root / "kept" / run_id / "nobody", root / "kept" / "another-run" / "b"):
+        elsewhere.mkdir(parents=True)
+        (elsewhere / paid).write_text('{"reply":1}')
+    code, out = perception(capsys, "remote", "fetch", "lab", run_id)
+    assert not of(out, "error"), out
+    mac = tmp_path / "mac"
+    assert not (mac / "kept").exists()
+    assert sorted(p.relative_to(mac / "kept-from").as_posix() for p in (mac / "kept-from").rglob("*") if not p.is_dir()) == \
+        [f"lab/{run_id}/b/{paid}"]
+    store = Store(mac)
+    assert store.db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()["status"] == "failed"
+
+    # carried on here: b alone runs (a's result came with the run), and uses the reply the host paid for
+    code, out = perception(capsys, "rerun", run_id, "--from", "b")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    assert json.loads((Path(rec) / "b-2.asked").read_text()) is False and len(executions(Path(rec), "a")) == 1
+    tasks = {t["node_id"]: t for t in Store(mac).db.execute("SELECT * FROM tasks WHERE run_id=?", (run_id,))}
+    assert json.loads(Path(json.loads(tasks["b"]["outputs"])["out"]["path"]).read_text()) == {"value": 102}
+    usage = json.loads(tasks["b"]["usage"])
+    assert usage["replies_from"] == ["lab"] and usage["ran_on"]["replies_from"] == ["lab"]
+    assert Store(mac).db.execute("SELECT 1 FROM cache WHERE key=?", (tasks["b"]["cache_key"],)).fetchone() is None
+    assert not list((mac / "kept" / run_id / "b").glob("*.json"))   # nothing of its own was paid for
+
+    # run again whatever is cached: whatever was kept too, so it asks (and keeps its own reply, for its own attempts)
+    code, out = perception(capsys, "rerun", run_id, "--from", "b", "--no-cache")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    assert json.loads((Path(rec) / "b-3.asked").read_text()) is True
+    assert not (mac / "kept-from" / "lab" / run_id / "b").exists() and len(list((mac / "kept" / run_id / "b").glob("*.json"))) == 1
+    task = Store(mac).db.execute("SELECT usage, cache_key FROM tasks WHERE run_id=? AND node_id='b'", (run_id,)).fetchone()
+    assert "replies_from" not in json.loads(task["usage"])
+    assert Store(mac).db.execute("SELECT 1 FROM cache WHERE key=?", (task["cache_key"],)).fetchone()   # this machine's own
+
+
+def test_a_kept_reply_that_came_back_as_a_link_is_left_and_the_rest_are_kept(tmp_path):
+    """Review of #66: looked at before anything is resolved, so a link (rsync makes none here) is skipped, at the file
+    or above it, and neither fails the import nor is read through."""
+    store, got = Store(tmp_path / "mac"), tmp_path / "got"
+    names = [c * 64 + ".json" for c in "abcd"]
+    (got / "kept" / "r" / "a").mkdir(parents=True)
+    (tmp_path / "outside.json").write_text('{"reply":"outside"}')
+    (got / "kept" / "r" / "a" / names[0]).write_text('{"reply":1}')
+    (got / "kept" / "r" / "a" / names[1]).symlink_to(tmp_path / "outside.json")
+    (got / "kept" / "r" / "a" / names[2]).symlink_to(got / "kept" / "r" / "a" / names[0])
+    (got / "kept" / "r" / "b").symlink_to(got / "kept" / "r" / "a")
+    rels = [f"kept/r/a/{n}" for n in names[:3]] + [f"kept/r/b/{names[0]}", f"kept/r/a/{names[3]}"]
+    assert remote_run.keep_replies(store, "lab", rels, got) == 1
+    assert [p.name for p in (tmp_path / "mac" / "kept-from").rglob("*.json")] == [names[0]]
+
+
+def test_a_kept_reply_the_host_names_anywhere_but_its_runs_folder_is_refused():
+
+    hex64 = "ab" * 32
+    graph = SimpleNamespace(nodes={"a": None})
+    dump = {"run": {"id": "r", "status": "failed", "created_at": 1.0, "finished_at": 2.0, "max_cost_usd": 0.0, "spent_usd": 0.0},
+            "tasks": [{"node_id": "a", "attempt": 1, "state": "failed", "cost_usd": 0.0, "gpu_vram_gb": 0.0}]}
+    assert remote_run.checked({**dump, "kept": [f"kept/r/a/{hex64}.json"]}, "r", graph)["kept"] == [f"kept/r/a/{hex64}.json"]
+    assert remote_run.checked(dump, "r", graph)["kept"] == []   # a host whose pipeline keeps none
+    for bad in (f"kept/other/a/{hex64}.json", f"kept/r/b/{hex64}.json", f"kept/r/a/../a/{hex64}.json", "kept/r/a/notes.json",
+                f"objects/{hex64}.json", f"/etc/{hex64}.json", 7):
+        with pytest.raises(remote_run.RemoteError, match="kept reply"):
+            remote_run.checked({**dump, "kept": [bad]}, "r", graph)
 
 
 def test_a_fetched_runs_bundle_is_the_one_exported_there_and_this_store_exports_the_same_layers(tmp_path, lab, capsys):
@@ -907,9 +993,14 @@ def test_a_host_used_once_is_swept_too(tmp_path, lab, capsys):
     time.sleep(2)
     assert store.db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone()   # within the grace after its end
     import perception.remote_coordinator as rc
+    # the replies its steps kept go with it (study data, as its work is), and those of a run no row names
+    for run in (run_id, "20200101-000000-abcdef"):
+        (host_root(lab) / "coordinator" / "kept" / run / "a").mkdir(parents=True)
+        (host_root(lab) / "coordinator" / "kept" / run / "a" / ("ab" * 32 + ".json")).write_text('{"reply":1}')
     store.db.execute("UPDATE runs SET finished_at = finished_at - ? WHERE id=?", (rc.PRUNE_GRACE_S + 60, run_id))
     assert wait_for(lambda: not store.db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone(), timeout=20)
     assert not (host_root(lab) / "coordinator" / "work" / run_id).exists()
+    assert not list((host_root(lab) / "coordinator" / "kept").iterdir())
 
 
 def test_a_run_whose_coordinator_died_goes_after_the_keep_days_too(tmp_path, lab, capsys):
@@ -1326,6 +1417,44 @@ def test_an_ended_run_is_kept_a_while_whatever_the_retention(tmp_path, monkeypat
     ended_run(store, "20261029-120000-aaaaaa", ago_s=5)
     ended_run(store, "20261029-120000-bbbbbb", ago_s=rc.PRUNE_GRACE_S + 60)
     assert rc.prune(store, 0, None) == ["20261029-120000-bbbbbb"]
+
+
+def test_a_forced_rerun_clears_kept_replies_only_in_the_stores_own_folders(tmp_path):
+    """Review of #66: `rerun --no-cache` walked kept-from/* through links, so a linked machine folder had the replies
+    of another place deleted."""
+    reg = Registry.load(NODES)
+    coord = Coordinator(Store(tmp_path / "store"), reg, [SelfBackend()])
+    doc = json.loads(graph_file(tmp_path, [work("b")]).read_text())
+    run = coord.create_run(compile_graph(doc, reg), doc)
+    elsewhere = tmp_path / "elsewhere" / run / "b"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / ("a" * 64 + ".json")).write_text("{}")
+    own = coord.store.root / "kept-from" / "lab" / run / "b"
+    own.mkdir(parents=True)
+    (own / ("b" * 64 + ".json")).write_text("{}")
+    (coord.store.root / "kept-from" / "linked").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    coord.rerun(run, "b", use_cache=False)
+    assert not own.exists() and list(elsewhere.iterdir())
+
+
+def test_kept_replies_no_run_names_go_whenever_a_prune_looks(tmp_path, monkeypatch):
+    """Review of #66: the replies of a run no row names any more (a prune stopped after its rows went) are removed by
+    the next prune, whether or not it removes a run, from the store's own (kept/) and from each machine's
+    (kept-from/MACHINE/). A run's own go with the run."""
+    import perception.remote_coordinator as rc
+    monkeypatch.setenv("PERCEPTION_HOME", str(tmp_path / "root" / "coordinator"))
+    store = Store(tmp_path / "root" / "coordinator")
+    here, gone = "20261029-120000-aaaaaa", "20261029-120000-cccccc"
+    ended_run(store, here, ago_s=5)
+    for base in ("kept", "kept-from/lab"):
+        for run in (here, gone):
+            (store.root / base / run / "a").mkdir(parents=True)
+            (store.root / base / run / "a" / ("ab" * 32 + ".json")).write_text('{"reply":1}')
+    left = lambda: sorted(p.relative_to(store.root).as_posix() for p in store.root.glob("kept*/**/*.json"))   # noqa: E731
+    assert rc.prune(store, 7 * 86400, None) == []   # no run to remove: the replies no run names go all the same
+    assert left() == [f"kept-from/lab/{here}/a/{'ab' * 32}.json", f"kept/{here}/a/{'ab' * 32}.json"]
+    store.db.execute("UPDATE runs SET finished_at = finished_at - ? WHERE id=?", (rc.PRUNE_GRACE_S + 60, here))
+    assert rc.prune(store, 0, None) == [here] and left() == []
 
 
 def test_the_orchestrators_environment_on_a_pod_has_a_python_no_newer_than_this_machines(tmp_path, monkeypatch):

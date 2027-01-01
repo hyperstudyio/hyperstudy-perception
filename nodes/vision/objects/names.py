@@ -35,7 +35,7 @@ with Node() as node:
         totals.update({"in": totals["in"] + n_in, "out": totals["out"] + n_out, "calls": totals["calls"] + 1})
         node.usage(usd=spent(totals["in"], totals["out"]), tokens_in=totals["in"], tokens_out=totals["out"], calls=totals["calls"])
 
-    haiku = Haiku(node.secret("ANTHROPIC_API_KEY"), spend)
+    haiku = Haiku(node.secret("ANTHROPIC_API_KEY"), spend, node)
 
     # 1. one call per shot, in order, each told the names used before it (never after)
     t0 = time.time()

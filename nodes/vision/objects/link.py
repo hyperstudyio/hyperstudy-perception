@@ -63,7 +63,7 @@ with Node() as node:
             node.usage(usd=spent(totals["in"], totals["out"]), tokens_in=totals["in"], tokens_out=totals["out"],
                        calls=totals["calls"])
 
-    haiku = Haiku(node.secret("ANTHROPIC_API_KEY"), spend)
+    haiku = Haiku(node.secret("ANTHROPIC_API_KEY"), spend, node)
 
     # 4. the crop check: the calls 1.1.0 made one after another (by label, VERIFY_BATCH tracks a call), several at once
     t0 = time.time()

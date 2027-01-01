@@ -11,6 +11,7 @@ reply with `each`.
 """
 
 import base64
+import hashlib
 import io
 import json
 import time
@@ -111,9 +112,15 @@ def labelled_keyframes(shot, keyframes_dir, faces, width) -> list[bytes]:
     return out
 
 
-def caption(client, model, effort, prompt, images, spend, schema=None):
+def caption(client, model, effort, prompt, images, spend, schema=None, keeper=None):
+    """One shot's caption. `keeper` (the node: kept, keep): a reply is kept as soon as it is paid for, and a reply kept
+    for the same model, effort, prompt, images and schema is returned without a call (an attempt after a failure)."""
     import anthropic
 
+    sent = {"call": "caption", "model": model, "effort": effort, "prompt": prompt, "schema": schema or SCHEMA,
+            "images": [hashlib.sha256(b).hexdigest() for b in images]}
+    if keeper is not None and (reply := keeper.kept(sent, sent["schema"]["required"])) is not None:
+        return reply
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(b).decode()}}
                for b in images] + [{"type": "text", "text": prompt}]
     try:
@@ -131,7 +138,10 @@ def caption(client, model, effort, prompt, images, spend, schema=None):
     text = next((b.text for b in response.content if b.type == "text"), None)
     if text is None:
         raise NodeError("internal", f"no text block in the response (stop_reason {response.stop_reason})")
-    return json.loads(text)
+    reply = json.loads(text)
+    if keeper is not None:
+        keeper.keep(sent, reply)
+    return reply
 
 
 def spent(model, tokens_in, tokens_out):
@@ -174,7 +184,7 @@ def run(node, more=None, each=None, schema_more=None):
                   f"Speech during this shot:\n{shot_speech(shot, words)}\n\nPeople seen in earlier shots:\n{roster_text}\n\n"
                   f"Previous shot: {previous or '(this is the first shot)'}\n\n{FACES_INSTRUCTIONS}\n\nFace roster so far:\n"
                   + ("\n".join(f"- {s}" for s in seen) or "(nobody yet)")) + (more(shot) if more else "")
-        cap = caption(client, model, effort, prompt, labelled_keyframes(shot, keyframes_dir, faces, width), spend, schema)
+        cap = caption(client, model, effort, prompt, labelled_keyframes(shot, keyframes_dir, faces, width), spend, schema, node)
         if each:
             each(shot, cap)
         for person in cap["people"]:
