@@ -1295,6 +1295,11 @@ def test_a_run_carried_on_here_is_left_as_it_is_by_a_later_fetch(tmp_path, lab, 
     code, out = perception(capsys, "remote", "fetch", "lab", run)            # the app's listing, or the user, again
     assert not of(out, "error"), out
     assert look() == before
+    # nor is it the host's to resume: it would spend there too, under the whole cap, and nothing of it be imported
+    sent = len(starts(tmp_path))
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads", "--run-id", run)
+    assert code == 1 and "carried on on this machine" in str(of(out, "error")[0]["problems"]) and len(starts(tmp_path)) == sent, out
+    assert look() == before
     assert asyncio.run(coord.run(run)) == "succeeded"
 
 
