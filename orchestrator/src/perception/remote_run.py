@@ -187,6 +187,7 @@ class Remote:
         self.home = f"{self.root}/coordinator"
         self.ssh = host.ssh()   # every command to a host goes through it (its overrides: hosts.Host.ssh)
         self.start_sent = False   # a run's start was sent: from then on it may be running there, answered or not
+        self.said_starting = False   # this start has said it is under way (starting): it is the one to take that back
         # node folders given with --nodes, as the copy names them: only ones inside the pipeline's files are sent
         self.nodes = []
         for n in nodes or []:
@@ -612,7 +613,9 @@ def start(remote: Remote, run: str, *args, **kwargs) -> dict:
     try:
         return _start(remote, run, *args, **kwargs)
     except BaseException:
-        if not remote.start_sent:
+        # only what this start said itself: one that stopped before saying so (a record that is another graph's, a
+        # token's account not found) leaves the record as an earlier start left it (review of #67)
+        if remote.said_starting and not remote.start_sent:
             not_started(run)
         raise
 
@@ -650,6 +653,7 @@ def _start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str,
         if continues:
             inherit_kept(Store(home()), continues, run, [n for n in graph.nodes if n not in finished])
     starting(run)
+    remote.said_starting = True
     remote.copy, remote.interpreter   # the copy and its environment before the video: a host that cannot run it gets no clip
     had = json.loads(record(run).read_text())
     if "copy" not in had:   # the copy it started with: status, attach and fetch call it (Remote.use_copy_of)
@@ -698,7 +702,9 @@ def _start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str,
     had = json.loads(record(run).read_text())
     # from here the run may be going there, answered or not (a pod's --run-id: review of #53); not answered yet, as a
     # resume's start may find the run gone from there and make it again (review of #55)
-    record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k != "start_answered"}, "start_sent": True}))
+    # (started_before: sent, this start is no longer one to take back)
+    record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k not in ("start_answered", "started_before")},
+                                       "start_sent": True}))
     try:
         got = remote.call("start", data=data)
     except RemoteError as e:

@@ -1658,6 +1658,16 @@ def test_a_start_under_way_and_a_continue_here_find_each_other(tmp_path, lab, ca
     finally:
         remote_run.Remote.copy = real
     assert code == 1 and remote_run.started_since_import(run) is None, out
+    # a start that stops before it says it is under way takes nothing back: the run, started there since (and its
+    # start sent), is still not carried on here
+    remote_run.starting(run)
+    path = remote_run.record(run)
+    sent = {k: v for k, v in json.loads(path.read_text()).items() if k != "started_before"}
+    path.write_text(json.dumps({**sent, "started_before": False}))          # (as a start from before this fix left it)
+    other = graph_file(tmp_path, [work("a", record_dir=rec, add=5)])        # another graph under its id: refused first
+    code, out = perception(capsys, "remote", "run", "lab", str(other), "--allow-uploads", "--run-id", run)
+    assert code == 1 and remote_run.started_since_import(run) == "lab", out
+    remote_run.not_started(run)
     # one that was sent and never fetched, on a host gone for good: said so, it is carried on as it is here
     remote_run.starting(run)
     code, out = perception(capsys, "continue", run, "--not-fetched", "--dry-run")
