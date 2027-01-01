@@ -535,8 +535,8 @@ def test_the_cli_turns_cloud_places_on_after_checking_aws(tmp_path, machine, mon
 def test_every_real_nodes_cuda_runner_fits_the_cloud_gpus_or_has_a_cpu_runner_on_linux():
     """Placement refuses a runner whose minimum_vram_gb is over the place's vram_gb: a CUDA runner asking for more than
     the L4 (22) or RunPod's cards (20) report is never placed on a machine started for one step, and a Linux run falls
-    back to its CPU runner. Only the sounds step asks for more: 23 GB for its longest piece, measured on an RTX 3090
-    (2026-10-31); a whole run's pod gets a card with that much (pod_run.gpus_for)."""
+    back to its CPU runner. No step asks for more: the sounds step did (23 GB for its longest piece) until its codec ran
+    over sections of a piece, and asks for 12 (8.86 GB held, an RTX PRO 6000, 2026-12-30)."""
     from perception.backends.cloud import RunPodBackend
     nodes = Path(__file__).resolve().parents[2] / "nodes"
     bigger = set()
@@ -545,4 +545,4 @@ def test_every_real_nodes_cuda_runner_fits_the_cloud_gpus_or_has_a_cpu_runner_on
             if r.accelerator == "cuda" and r.minimum_vram_gb > min(CloudBackend.caps.vram_gb, RunPodBackend.caps.vram_gb):
                 bigger.add(m.id)
                 assert any(c.accelerator == "cpu" and "linux/amd64" in c.platforms for c in m.runners), m.ref
-    assert bigger == {"audio.sounds"}
+    assert bigger == set()

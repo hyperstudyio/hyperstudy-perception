@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 resolution-markers = [
     "sys_platform == 'win32'",
@@ -721,7 +721,7 @@ requires-dist = [
     { name = "av", specifier = "==16.1.0" },
     { name = "perception-node", editable = "../../sdk" },
     { name = "pillow" },
-    { name = "py-feat", specifier = "==2.1.5" },
+    { name = "py-feat", specifier = "==2.1.7" },
     { name = "pyarrow", specifier = "==26.0.0" },
     { name = "scikit-learn" },
 ]
@@ -780,7 +780,7 @@ wheels = [
 
 [[package]]
 name = "py-feat"
-version = "2.1.5"
+version = "2.1.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "celluloid" },
@@ -793,6 +793,7 @@ dependencies = [
     { name = "pandas" },
     { name = "pillow" },
     { name = "plotly" },
+    { name = "pyarrow" },
     { name = "safetensors" },
     { name = "scikit-image" },
     { name = "scikit-learn" },
@@ -806,9 +807,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "xgboost" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6c/ab/97207c2f28c189e79dce829988a2b05b944bec5bab273ffe1a6143acd69b/py_feat-2.1.5.tar.gz", hash = "sha256:edba92b9989ee50c5ba58c343c8467c0114a3db66905240221ef393a17f31dd5", size = 10682701, upload-time = "2026-10-08T20:58:01.153Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/64/c9/7c889afee97a300352bd08ef1005c8017805c0f162e5c72f45ccdff4275a/py_feat-2.1.7.tar.gz", hash = "sha256:a8324a65d37be60324143707756b1927e0a61ddab7457a6c78252d91edc965c8", size = 10550318, upload-time = "2027-01-01T00:06:56.52Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cc/73/a62ed9f297df42ce60c5b3795a7ad252d23c562a8b2b959afa2a4852808e/py_feat-2.1.5-py2.py3-none-any.whl", hash = "sha256:f05efd61bb5824b6ce16a4dce17d3e6b698901be159310f697d81693b9d1f385", size = 10654460, upload-time = "2026-10-08T20:57:58.494Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/ae/2472e02ec4736b5c4d46facb508355de536b91977a625e857b002a453e8d/py_feat-2.1.7-py2.py3-none-any.whl", hash = "sha256:0e44b7001bf280fdfe2b872f51341ce98c0db6ce35eb08d9327966a238842346", size = 10518334, upload-time = "2027-01-01T00:06:54.836Z" },
 ]
 
 [[package]]
@@ -1084,13 +1085,13 @@ wheels = [
 
 [[package]]
 name = "torchcodec"
-version = "0.17.0"
+version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e0/53/33acd60b2880ed4b0d6526436f691a0f447de7b53aceb42eb58a9719e474/torchcodec-0.17.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:3d69d30fbd2d5f9cc6d63c6d970acb5fa3aeddb5524a059f0ca538a83972f65c", size = 4219893, upload-time = "2026-09-30T12:52:54.86Z" },
-    { url = "https://files.pythonhosted.org/packages/75/20/5692a1177b4be33086770970dcf83effa821376f447899cea3ba850ea2fa/torchcodec-0.17.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:81655cf25e168e74f27aee29db9fc16e37a9f5b2a188a0f7fe25cdfaab2ddd2e", size = 8854331, upload-time = "2026-09-30T12:52:56.445Z" },
-    { url = "https://files.pythonhosted.org/packages/05/44/d00a4df9c8985c6ce9e6d1e3f861496cdcde8b5b4b7543358d49e03f7337/torchcodec-0.17.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:defd5f0901999c9e981f6465a0f4aac8b5a5147e38e539b77c0711c015cf5349", size = 9972897, upload-time = "2026-09-30T12:52:59.059Z" },
-    { url = "https://files.pythonhosted.org/packages/f4/e4/0f2a356d6d08b1e2ece096288a02f2978806d077cac7a8340adf312b21ed/torchcodec-0.17.0-cp312-cp312-win_amd64.whl", hash = "sha256:0771bc114ff75a30f0ea8aa82cc7b259c518214eafe73fee2e606d745d77942b", size = 6810114, upload-time = "2026-09-30T12:53:00.966Z" },
+    { url = "https://files.pythonhosted.org/packages/58/9a/98839d886486831d5cbc8ed683902882f8b1a67f65d4064fde23280cc19f/torchcodec-1.0.0-py3-none-macosx_14_0_arm64.whl", hash = "sha256:7c9af80d753d575d2e0afe51e8ad9d8aed450ce8900bc9015e7139c77c3318f5", size = 4407234, upload-time = "2026-12-02T09:48:11.923Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/2c/c443160760e5e1a77d6e4462714f6b1060e8323177419a18853e5f1954fd/torchcodec-1.0.0-py3-none-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:f75d205638f98528fc839e1664bedcbfc023fb85c3fb2acad45021a5a4fb3437", size = 8851824, upload-time = "2026-12-02T09:48:14.257Z" },
+    { url = "https://files.pythonhosted.org/packages/66/83/217cbee387a4c95d95eaf231944700472cd17a97d336bb3d226875f9e895/torchcodec-1.0.0-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:8c6e3b826fe8ba9250cf40887a728df15637a251edf0ee18dfee04f733b553da", size = 9981135, upload-time = "2026-12-02T09:48:17.526Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/22/145cc1c00f518ddf06c6fc3b79c9916967d3edb7c8dc208225d64e7e859e/torchcodec-1.0.0-py3-none-win_amd64.whl", hash = "sha256:fe2a6d8b82bb4f84bad97bba0e4c4750abcf073633bdf03a1a40bb9809bf7b27", size = 6392145, upload-time = "2026-12-02T09:48:20.037Z" },
 ]
 
 [[package]]

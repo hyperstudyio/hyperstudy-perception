@@ -181,13 +181,17 @@ def feature_of(graph: Graph, node) -> str | None:
     return found[0] if len(found) == 1 else None
 
 
-def plan(coord: Coordinator, graph: Graph, allow_downloads: bool = False, allow_uploads: bool = False) -> Plan:
+def plan(coord: Coordinator, graph: Graph, allow_downloads: bool = False, allow_uploads: bool = False,
+         have_inputs: bool = True) -> Plan:
+    """`have_inputs` False: the plan before the graph's inputs are here (a host asked whether it could run a graph,
+    before the video is sent to it): where each node would run, its keys and its downloads, with no node known to be
+    cached and no length to estimate from."""
     known: dict[str, dict[str, Artifact]] = {}   # node -> outputs, when its result is cached
-    graph_inputs = {name: coord._graph_input(graph, name) for name in graph.spec.inputs}
+    graph_inputs = {name: coord._graph_input(graph, name) for name in graph.spec.inputs} if have_inputs else {}
     out, places = [], {}
     video_s = None   # the video's length: from a cached decode below, else ffprobe on the graph input
     for name, spec in graph.spec.inputs.items():
-        if spec.type == "video.v1" and not video_s:
+        if have_inputs and spec.type == "video.v1" and not video_s:
             video_s = probe_seconds(graph.input_path(name))
     for node in graph.nodes.values():
         m = node.manifest
@@ -215,7 +219,8 @@ def plan(coord: Coordinator, graph: Graph, allow_downloads: bool = False, allow_
             inputs = {}
             for name, ref in node.inputs.items():
                 if ref.node is None:
-                    inputs[name] = graph_inputs[ref.name]
+                    if ref.name in graph_inputs:
+                        inputs[name] = graph_inputs[ref.name]
                 elif ref.node in known:
                     inputs[name] = known[ref.node][ref.name]
             if len(inputs) == len(node.inputs):

@@ -110,6 +110,7 @@
         "models": { "type": "array", "items": { "$ref": "#/$defs/model" } },
         "config": { "type": "object" },
         "device": { "type": ["string", "null"] },
+        "sizing": { "type": "object", "description": "What the step chose from the device's memory, where the choice changes the data (a batch size, how many faces a pass). Absent when it chose nothing." },
         "run_at": { "type": ["string", "null"] },
         "timings": { "type": "object" }
       }
@@ -304,6 +305,7 @@
           "outputs": { "type": "array", "items": { "type": "string" }, "description": "The order of values: arousal, dominance, valence." },
           "rate": { "type": "integer", "description": "Samples per second." },
           "min_samples": { "type": "integer", "description": "A clip shorter than this has no output (null values; the layer's emotion is then empty)." },
+          "max_samples": { "type": "integer", "description": "A clip longer than this is scored in the fewest equal windows of at most this many samples, end to end, and its values are the mean of theirs. Absent: every clip was one pass." },
           "input": { "type": "string" },
           "input_norm": { "type": "object", "required": ["mean", "std", "epsilon"], "description": "The model's input is (x - mean) / (std + epsilon), x the samples as int16 / 32768.",
                           "properties": { "mean": { "type": "number" }, "std": { "type": "number" }, "epsilon": { "type": "number" } } },

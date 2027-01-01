@@ -10,7 +10,7 @@ layers/faces_untracked.parquet  per detection that is in no track (raw.untracked
                                 of py-feat's values for it, so tracking can be revisited with other thresholds. In
                                 py-feat's row order (frames in time order, RetinaFace's order within a frame).
 
-What py-feat's frame holds and where each column is kept (Detectorv2, py-feat 2.1.5), for a tracked face:
+What py-feat's frame holds and where each column is kept (Detectorv2, py-feat 2.1.7), for a tracked face:
   FaceRectX/Y/Width/Height   the layer's samples[].box (to 0.1 px); unrounded here (box)
   FaceScore                  here (score); tracking.py drops faces below MIN_FACE_SCORE
   x_0..67, y_0..67           faces_detail lmk (0.1 px)

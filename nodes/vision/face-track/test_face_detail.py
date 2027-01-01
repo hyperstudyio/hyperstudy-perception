@@ -184,3 +184,23 @@ def test_an_embedding_value_that_is_not_a_number_is_an_error_not_invalid_json(ba
 def test_an_embeddings_sample_needs_every_value():
     with pytest.raises(ValueError, match="511 embedding values"):
         embedding_sample(1.5, embedding(row(0))[:-1])
+
+
+def test_rows_taken_for_the_side_files_do_not_each_keep_a_copy_of_every_row():
+    """py-feat 2.1.6 keeps its float32 columns in one block: table.loc[label, columns] then copies those columns of
+    every row for each row asked for, and a kept row holds the copy (222 GB for a 45 minute video's faces)."""
+    import numpy as np
+    import pandas as pd
+    rows, names = 2000, [f"c{k}" for k in range(60)]
+    table = pd.DataFrame(np.arange(rows * 60, dtype=np.float32).reshape(rows, 60), columns=names, index=range(100, 100 + rows))
+    columns = [names[k] for k in (5, 6, 20, 41, 42, 57)]             # not evenly spaced, as the detail's are not
+    a_copy_each = [table.loc[label, columns] for label in (100, 101)]
+    assert a_copy_each[0].to_numpy().base.nbytes == rows * len(columns) * 4      # what the node did: every row, per row
+    assert not np.shares_memory(a_copy_each[0].to_numpy(), a_copy_each[1].to_numpy())
+    import face_detail
+    once = face_detail.picked(table, columns)
+    kept = [once.loc[label] for label in table.index]
+    behind = {id(r.to_numpy().base): r.to_numpy().base.nbytes for r in kept if r.to_numpy().base is not None}
+    held = sum(behind.values()) + sum(r.to_numpy().nbytes for r in kept if r.to_numpy().base is None)
+    assert held <= rows * len(columns) * 4                            # every row kept: one table's worth, not rows of them
+    assert kept[7][columns[2]] == table.loc[107, columns[2]] and kept[7].tolist() == table.loc[107, columns].tolist()

@@ -141,11 +141,23 @@ def dropped(r):
     return "+".join(why) or None
 
 
+def read(fex, names):
+    """(row label, {column: value}) for each py-feat row, from these columns alone, taken once as float64 (exact for
+    py-feat's float32). Not fex.iterrows(): the table has text columns, so pandas answers that by building every row and
+    all ~2,200 columns as Python objects first (3 GB for 30,000 faces, growing with the film)."""
+    names = list(names)
+    for label, values in zip(fex.index, fex.loc[:, names].to_numpy(np.float64)):
+        yield label, dict(zip(names, values))
+
+
+FILTER = ("frame", "FaceRectX", "FaceRectWidth", "FaceRectHeight", "FaceScore")   # what `dropped` and `untracked` read
+
+
 def untracked(fex, fps):
     """The faces py-feat detected that tracking leaves out (see dropped): (row label, frame, t, why), in py-feat's
     order. build_tracks puts every row detection_rows keeps in a track, so these are all the faces in no track."""
     out = []
-    for index, r in fex.iterrows():
+    for index, r in read(fex, FILTER):
         why = dropped(r)
         if why not in (None, "none"):
             out.append((index, int(r["frame"]), round(float(r["frame"]) / fps, 3), why))
@@ -155,15 +167,17 @@ def untracked(fex, fps):
 def detection_rows(fex, fps):
     """py-feat rows -> detections kept for tracking (size and score filtered: dropped), with ArcFace embeddings."""
     emotion_cols = list(fex.emotion_columns)
+    names = dict.fromkeys((*FILTER, "FaceRectY", "Yaw", "Pitch", "gaze_yaw", "gaze_pitch", *emotion_cols, *MOUTH_AUS))
+    embeddings = fex.loc[:, [f"Identity_{i + 1}" for i in range(512)]].to_numpy(np.float32)
     rows = []
-    for index, r in fex.iterrows():
+    for at, (index, r) in enumerate(read(fex, names)):
         if dropped(r) is not None:
             continue
         rows.append({
             "index": index, "t": round(float(r["frame"]) / fps, 3), "frame": int(r["frame"]),
             "box": [float(r["FaceRectX"]), float(r["FaceRectY"]), float(r["FaceRectWidth"]), float(r["FaceRectHeight"])],
             "score": float(r["FaceScore"]),
-            "embedding": np.array([r[f"Identity_{i + 1}"] for i in range(512)], dtype=np.float32),
+            "embedding": embeddings[at].copy(),   # its own 512 values, not a hold on every row's
             "yaw": float(r["Yaw"]), "pitch": float(r["Pitch"]),
             "gaze_yaw": float(r["gaze_yaw"]), "gaze_pitch": float(r["gaze_pitch"]),
             "emotions": {c: float(r[c]) for c in emotion_cols},

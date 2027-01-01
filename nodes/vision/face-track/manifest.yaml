@@ -1,5 +1,5 @@
 id: vision.face-track
-version: 1.4.0
+version: 1.5.0
 stage: faces
 title: Face tracks
 description: Face tracks within shots, identity clusters across the video (py-feat + ArcFace), crops, per-sample landmarks, action units, emotions and pose (the detail side file), the per-sample 478-point face mesh (the mesh side file), the per-sample ArcFace identity embeddings (the embeddings side file), and the rest of py-feat's output as two raw Parquet side files (per sample the detection score, unrounded box, head translation, blendshapes and mesh depth; and every detected face no track holds, with all its values)
@@ -12,6 +12,11 @@ outputs: {faces: bundle.faces@0.1, detail: bundle.faces_detail@0.1, mesh: bundle
 config:
   fps: {type: number, exclusiveMinimum: 0, maximum: 30, default: 8, description: "frames sampled per second"}
   cluster_threshold: {type: number, minimum: 0, maximum: 2, default: 0.65}
+  # The most frames the detector takes at once. Fewer where the least device of its kind (a 24 GB card, a 16 GB Mac)
+  # does not hold that many frames of the video's size (sizing.py: 10.6 GB for 32 frames of 1080p on CUDA, 41 GB of
+  # 4K), the same on every machine, as py-feat's values differ a little between batch sizes; the layer's
+  # producer.sizing records the batch used. More than 8 is no faster. A batch's faces
+  # go through py-feat's models in passes (sizing.py; its face_batch_size), so a crowd costs time, not memory.
   batch_size: {type: integer, minimum: 1, default: 32}
   # Frame-decoding processes beside the detector (py-feat's DataLoader workers); null is automatic: 4 where workers
   # can be forked (Linux), none where they would be spawned (macOS). See loader.py. Workers do not change the output.
@@ -19,7 +24,9 @@ config:
 runners:
   - {kind: native, env: envs/faces, entry: node.py, accelerator: mps, platforms: [darwin/arm64]}
   # The faces lock resolves PyPI's CUDA 13 torch wheels on Linux (needs an NVIDIA driver >= 580).
-  - {kind: native, env: envs/faces, entry: node.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 8}
+  # 16: the default batch of 1080p frames needs 10.7 GB (sizing.py), 12.6 with the headroom a node plans within, and
+  # a card is asked for before a video is sent to it. A 4K video needs a 24 GB card.
+  - {kind: native, env: envs/faces, entry: node.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 16}
   - {kind: native, env: envs/faces, entry: node.py, accelerator: cpu}
   # TODO: [PERCEPTION-GRAPH] Phase 1 step 7 - CUDA image for linux/amd64 (pinned digest), validated against MPS output
   # Plan: docs/plans/GRAPH_MVP_PLAN.md#phase-1--local-mvp
@@ -29,6 +36,6 @@ prepare: prepare.py
 models:
   # py-feat fetches its weights from hf://py-feat/* on first use, through its own fallback logic: `plan` cannot check
   # them repository by repository, so no hf:// source is declared here for the cache check.
-  - {id: "py-feat Detectorv2 (RetinaFace + multitask)", source: "py-feat==2.1.5 (weights from hf://py-feat)",
+  - {id: "py-feat Detectorv2 (RetinaFace + multitask)", source: "py-feat==2.1.7 (weights from hf://py-feat)",
      licence: "py-feat code MIT; v2 weights non-commercial", licence_mode: academic-only}
-  - {id: "ArcFace (InsightFace, via py-feat)", source: "py-feat==2.1.5", licence: research-only weights, licence_mode: academic-only}
+  - {id: "ArcFace (InsightFace, via py-feat)", source: "py-feat==2.1.7", licence: research-only weights, licence_mode: academic-only}

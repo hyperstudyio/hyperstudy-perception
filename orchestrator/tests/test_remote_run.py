@@ -1351,3 +1351,31 @@ def test_the_orchestrators_environment_on_a_pod_has_a_python_no_newer_than_this_
     pod = venv(PodHost("runpod", "root@pod", "/srv/hp", caps, time.time(), port=22, pod_keys=str(tmp_path)))
     assert f"--python '>=3.12,<{sys.version_info.major}.{sys.version_info.minor + 1}' " in pod
     assert "--python '>=3.12' " in venv(Host("lab", "lab", "/srv/hp", caps, time.time()))
+
+
+def test_a_host_that_could_not_start_a_run_is_asked_before_its_inputs_are_sent(tmp_path, lab, capsys, monkeypatch):
+    """A 45 minute video took a pod half an hour to receive before the pod's plan refused the run (no --allow-downloads,
+    2026-12-31). The host is asked first, with the graph and no inputs: a node with no place there, and weights a run
+    may not fetch, are refused with nothing of the run's sent, in words that say which it was."""
+    rec = str(tmp_path / "rec")
+    sent = lambda: sorted(p.name for p in (host_root(lab) / "objects").glob("*")) if (host_root(lab) / "objects").exists() else []
+    node = {**work("a", record_dir=rec), "place": "native:cuda"}
+    code, out = perception(capsys, "remote", "run", "lab", str(graph_file(tmp_path, [node])), "--allow-uploads")
+    assert code == 1 and not of(out, "plan")[0]["ok"] and sent() == [], out
+    assert "remote_coordinator check" in (lab / "argv.log").read_text() and "remote_coordinator start" not in (lab / "argv.log").read_text()
+
+    token = "hf_" + "7e1d" * 8   # made up
+    monkeypatch.setenv("HF_TOKEN", token)
+    monkeypatch.setattr(remote_run, "hf_account", lambda t: "tester")
+    keys_on(tmp_path)
+    gated = [work("a", record_dir=rec), {"id": "g", "uses": "test.gated@1.0.0", "inputs": {"a": "$nodes.a.out"}, "config": {"record_dir": rec}}]
+    code, out = perception(capsys, "remote", "run", "lab", str(graph_file(tmp_path, gated)), "--allow-uploads")
+    problems = of(out, "error")[0]["problems"]
+    assert code == 1 and sent() == [] and len(problems) == 1, out
+    assert problems[0].startswith("g: its weights are not on this machine (test-gated-weights)") and "--allow-downloads" in problems[0]
+    assert token not in (lab / "argv.log").read_text() and "remote_coordinator start" not in (lab / "argv.log").read_text()
+    # allowed to fetch them: the same graph runs, the inputs sent after the host said it could
+    code, out = perception(capsys, "remote", "run", "lab", str(graph_file(tmp_path, gated)), "--allow-uploads", "--allow-downloads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded" and len(sent()) >= 1, out
+    log = (lab / "argv.log").read_text()
+    assert log.rindex("remote_coordinator check") < log.rindex("remote_coordinator start")

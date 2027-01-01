@@ -57,7 +57,8 @@ def test_the_side_files_have_the_schemas_required_fields():
     assert set(spec["properties"]["speakers"]["additionalProperties"]["required"]) <= set(sp["speakers"]["A"])
     assert sp["contour"]["f0_hz"] == m["contour"]["f0_hz"]
     em = emotion_side(units, [(1600, 24000), (32000, 54400)], LABELS, [[0.5, 0.4, 0.3], None], "odyssey@x",
-                      {"mean": -8e-05, "std": 0.08}, 1e-6, 400, 16000)
-    assert set(SCHEMA["$defs"]["side"]["prosody_emotion"]["required"]) <= set(em)
+                      {"mean": -8e-05, "std": 0.08}, 1e-6, 400, 16000, 480000)
+    assert set(SCHEMA["$defs"]["side"]["prosody_emotion"]["required"]) <= set(em) and em["max_samples"] == 480000
+    assert set(em) <= set(SCHEMA["$defs"]["side"]["prosody_emotion"]["properties"])
     assert em["utterances"] == [{"utt": "utt:0", "samples": [1600, 24000], "values": [0.5, 0.4, 0.3]},
                                 {"utt": "utt:1", "samples": [32000, 54400], "values": None}]

@@ -1,5 +1,5 @@
 id: audio.asr
-version: 1.1.0
+version: 1.2.0
 stage: transcribe
 title: Speech transcript
 description: Word-timed transcript and utterances (Parakeet TDT v3); voices come from diarization
@@ -11,12 +11,18 @@ config:
   # the model, by its MLX id for every runner: the CUDA and CPU runners read NVIDIA's checkpoint it was converted from
   # (nemo_model.CHECKPOINTS)
   model: {enum: [mlx-community/parakeet-tdt-0.6b-v3], default: mlx-community/parakeet-tdt-0.6b-v3}
+  # The longest stretch transcribed in one pass: a longer recording is cut at its pauses into pieces no longer than
+  # this, each ending at the quietest moment of its last quarter (pieces.py). Chosen for accuracy, not memory: the
+  # longer the pass, the more speech the model leaves out (pieces.py's benchmark). The cuts depend on the recording
+  # alone, so a transcript is the same on every machine, and the step's memory does not grow with the recording.
+  piece_seconds: {type: number, minimum: 5, maximum: 300, default: 30}
 runners:
   - {kind: native, env: envs/audio, entry: node.py, accelerator: mps, platforms: [darwin/arm64]}
   # NVIDIA NeMo's Parakeet (node_nemo.py), the same layer and side file. PyPI's torch 2.12 wheels for Linux are built
-  # for CUDA 13 (envs/asr-cuda): an NVIDIA driver >= 580. 4 GB: the 0.6B model in float32 (2.4 GB) and its work, an
-  # estimate (not yet run on a GPU); attention over the whole recording grows with the square of its length
-  - {kind: native, env: envs/asr-cuda, entry: node_nemo.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 4}
+  # for CUDA 13 (envs/asr-cuda): an NVIDIA driver >= 580. 8 GB: over a 45 minute soundtrack in 104 pieces its process
+  # held 5.98 GB (the driver's count: PyTorch reserved 5.3 of it, the 0.6B model's float32 weights 2.4, the rest the
+  # CUDA context and cuDNN; an RTX PRO 6000, 2026-12-30), whatever the recording's length
+  - {kind: native, env: envs/asr-cuda, entry: node_nemo.py, accelerator: cuda, platforms: [linux/amd64], minimum_vram_gb: 8}
   - {kind: native, env: envs/asr-cuda, entry: node_nemo.py, accelerator: cpu, platforms: [linux/amd64]}
 resources: {cpu_cores: 2, memory_gb: 6, gpu: shared}
 # fetches the weights ahead of a run (perception setup): the ones its environment's runner loads

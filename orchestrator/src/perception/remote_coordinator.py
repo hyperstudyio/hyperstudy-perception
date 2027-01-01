@@ -449,18 +449,11 @@ def release(run: str):
 
 def cmd_start(args) -> int:
     spec = json.loads(sys.stdin.read())
-    keys = spec.pop("keys", None) or {}
-    if not isinstance(keys, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in keys.items()):
-        raise Refusal("keys: not names and values")
+    keys = _keys(spec)
     run, nodes = spec.get("run", ""), spec.get("nodes", [])
     folder = run_folder(run)
     folder.mkdir(parents=True, exist_ok=True)
-    # the gated weights its steps read are its Hugging Face account's (hosts.hf_home): for its plan here, and for serve,
-    # which inherits it, and gives it to the steps with download secrets alone as their HF_HOME (backends/base.node_env)
-    if (account := spec.get("hf_account")) is not None:
-        if not isinstance(account, str) or not ACCOUNT_NAME.fullmatch(account):
-            raise Refusal(f"hf_account: not an account's name: {account!r}")
-        os.environ[GATED_HF_HOME] = hf_home(str(root()), account)
+    _gated_home(spec)
     # under the run's lock, which its coordinator takes too for its last step (releasing the holds, then its pid): so a
     # start either sees it running (and it releases them after) or sees it ended
     from .hosts import KEEP_DAYS
@@ -480,6 +473,71 @@ def cmd_start(args) -> int:
             # retention would never remove them (review of #46)
             if not running and not alive(run):
                 release(run)
+
+
+def plan_problems(p, nodes=None) -> list[str]:
+    """Why a host's plan would not run, a line a node: no place for it here, a key it was not given, weights it may not
+    fetch. `nodes`: only these of its nodes."""
+    out = []
+    for n in p.nodes if nodes is None else nodes:
+        if not n.where:
+            out.append(f"{n.id}: {n.why_not or 'cannot run here (see the plan)'}")
+        elif n.missing_secrets:
+            out.append(f"{n.id}: needs {', '.join(n.missing_secrets)}, which this run was not given")
+        elif n.downloads and not p.allow_downloads:
+            out.append(f"{n.id}: its weights are not on this machine ({', '.join(x.id for x in n.downloads)}): "
+                       "run with --allow-downloads to let it fetch them")
+        elif n.upload_to and not n.cached and not p.allow_uploads:
+            out.append(f"{n.id}: sends {', '.join(n.uploads) or 'its inputs'} to {n.upload_to}: run with --allow-uploads")
+    return out
+
+
+def _gated_home(spec: dict):
+    """The gated weights a run's steps read are its Hugging Face account's (hosts.hf_home): for its plan here, and for
+    serve, which inherits it, and gives it to the steps with download secrets alone as their HF_HOME
+    (backends/base.node_env)."""
+    if (account := spec.get("hf_account")) is not None:
+        if not isinstance(account, str) or not ACCOUNT_NAME.fullmatch(account):
+            raise Refusal(f"hf_account: not an account's name: {account!r}")
+        os.environ[GATED_HF_HOME] = hf_home(str(root()), account)
+
+
+def _keys(spec: dict) -> dict:
+    keys = spec.pop("keys", None) or {}
+    if not isinstance(keys, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in keys.items()):
+        raise Refusal("keys: not names and values")
+    return keys
+
+
+def cmd_check(args) -> int:
+    """Whether a run of this graph could start here, asked before its inputs are sent (a 45 minute video took a pod
+    half an hour to receive, and then the plan refused the run: 2026-12-31): the same plan a start makes, without the
+    inputs. It refuses only what a start would refuse whatever the inputs: a node with no place here, a key a node's
+    own work needs, and, where nothing is cached here (so no node can be spared its work), weights that may not be
+    fetched and the keys to fetch them. Nothing is made or held for the run."""
+    spec = json.loads(sys.stdin.read())
+    keys = _keys(spec)
+    _gated_home(spec)
+    from .cli import plan_json
+    from .plan import plan as make_plan
+    store, reg, doc = Store(home()), registry(spec.get("nodes", [])), spec["graph"]
+    if problems := refused_places(doc):
+        raise Refusal(*problems)
+    try:
+        graph = compile_graph(doc, reg)
+    except GraphError as e:
+        raise Refusal(*e.problems)
+    keys = {k: v for k, v in keys.items() if k in declared(graph)}
+    p = make_plan(Coordinator(store, reg, backends(), keys), graph, allow_downloads=bool(spec.get("allow_downloads")),
+                  allow_uploads=bool(spec.get("allow_uploads")), have_inputs=False)
+    nothing_cached = store.db.execute("SELECT 1 FROM cache LIMIT 1").fetchone() is None
+    bad = [n for n in p.nodes if not n.where or (set(n.missing_secrets) & set(n.secrets))
+           or (nothing_cached and (n.missing_secrets or (n.downloads and not p.allow_downloads)))]
+    if bad:
+        print(json.dumps({"ok": False, "plan": plan_json(p), "problems": plan_problems(p, bad)}), flush=True)
+        return 1
+    answer(checked=True)
+    return 0
 
 
 def _number_ok(x) -> bool:
@@ -528,8 +586,7 @@ def _start(spec: dict, keys: dict, run: str, nodes: list[str], folder: Path) -> 
                       allow_uploads=bool(spec.get("allow_uploads")))
         if not p.ok:   # it would not run here: the host's own plan says why, and nothing is created
             print(json.dumps({"ok": False, "plan": plan_json(p),
-                              "problems": [f"{n.id}: {n.why_not or 'cannot run here (see the plan)'}" for n in p.nodes
-                                           if not n.where or n.missing_secrets or n.downloads]}), flush=True)
+                              "problems": plan_problems(p)}), flush=True)
             return 1, False
         coord.create_run(graph, doc, allow_uploads=bool(spec.get("allow_uploads")), run_id=run)
     from .hosts import KEEP_DAYS
@@ -695,6 +752,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="action", required=True)
     sub.add_parser("start").add_argument("--nodes", action="append")   # start reads them from its spec
     sub.choices["start"].set_defaults(fn=cmd_start)
+    sub.add_parser("check").add_argument("--nodes", action="append")   # as start: from its spec
+    sub.choices["check"].set_defaults(fn=cmd_check)
     sw = sub.add_parser("sweep")
     sw.add_argument("--keep-s", type=float, required=True)
     sw.add_argument("--min-free-gb", type=float)

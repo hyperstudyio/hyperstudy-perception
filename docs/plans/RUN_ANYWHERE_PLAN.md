@@ -212,7 +212,7 @@ The full graph on OOO clip 3 (92 s), `remote run runpod`, from a throwaway store
 - **What the first pods found, each fixed and then passing on a pod:** the image keeps uv off PATH (the pod runs
   node-setup.sh); uv picked a Python without av's wheels (this machine's Python, in the environment's name); facing's
   MediaPipe needs libEGL and libGLESv2 (in the image); sounds ran out of memory on 24 GB cards (expandable segments,
-  and its measured 23 GB: whole-run pods get GPUs with what the graph's CUDA steps need); one malformed reply from
+  and its measured 23 GB, 8 GB since its codec runs in sections: whole-run pods get GPUs with what the graph's CUDA steps need); one malformed reply from
   gpt-audio failed prosody_captions (asked again once).
 - **Lifecycle:** a failed run is fetched and its pod deleted; no pod left on the account after six; three that failed
   before the run started cost $0.00-0.04 each.

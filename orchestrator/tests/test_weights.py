@@ -125,7 +125,7 @@ def test_a_model_for_some_runners_is_a_download_only_where_one_of_them_runs():
     from pathlib import Path
 
     from perception.manifests import Manifest, Registry
-    asr = Registry.load(Path(__file__).resolve().parents[2] / "nodes").get("audio.asr@1.1.0")
+    asr = Registry.load(Path(__file__).resolve().parents[2] / "nodes").get("audio.asr@1.2.0")
     by_accelerator = {r.accelerator: [x.id for x in asr.models_for(r)] for r in asr.runners}
     assert by_accelerator == {"mps": ["mlx-community/parakeet-tdt-0.6b-v3"], "cuda": ["nvidia/parakeet-tdt-0.6b-v3"],
                               "cpu": ["nvidia/parakeet-tdt-0.6b-v3"]}
@@ -150,7 +150,7 @@ def test_diarize_declares_every_model_asr_can_record():
 
     from perception.manifests import Registry
     reg = Registry.load(Path(__file__).resolve().parents[2] / "nodes")
-    asr, diarize = reg.get("audio.asr@1.1.0"), reg.get("audio.diarize@1.1.0")
+    asr, diarize = reg.get("audio.asr@1.2.0"), reg.get("audio.diarize@1.1.0")
     declared = {x.id: x for x in diarize.models}
     for x in asr.models:
         assert x.id in declared, x.id

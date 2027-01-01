@@ -117,6 +117,42 @@ def run_mn40(loaded, windows, dev):
         return torch.sigmoid(logits).cpu().numpy()
 
 
+# PE-A-Frame's first stage is a convolutional codec over the samples themselves (DAC's encoder: 48,000 a second in,
+# one frame of CODEC_HOP samples out). It is where the memory goes: over a 140 s piece, 23.08 GB on CUDA, 11.2 GB of
+# it one convolution's workspace, more than a "24 GB" card has left (23.43 GiB in all; run a0e870's card). A
+# convolution sees only the samples near it, so the codec runs over sections of CODEC_SECTION frames, each with
+# CODEC_CONTEXT frames more on both sides whose output is dropped, and its frames are laid end to end: 8.19 GB, and
+# the frames are one pass's (to 8.5e-5 of values near 0.5, with 8 frames of context as with 16; 2.5e-3 with 4). The
+# transformer after it still attends over the whole piece, which is what its scores depend on (sound_events.py).
+CODEC_HOP, CODEC_SECTION, CODEC_CONTEXT = 1920, 500, 16
+
+
+def sections(frames: int, section: int = CODEC_SECTION, context: int = CODEC_CONTEXT) -> list[tuple[int, int, int, int]]:
+    """(given from, given to, kept from, kept to), in frames, of each section of a recording of this many frames."""
+    return [(max(0, a - context), min(frames, a + section + context), a, min(frames, a + section))
+            for a in range(0, max(frames, 1), section)]
+
+
+def codec_in_sections(encoder):
+    """Make a DAC encoder run over sections() of its input, for the same frames as one pass. Samples past the last
+    whole frame go with the last section."""
+    whole = encoder.forward
+
+    def forward(hidden_state):
+        import torch
+        samples = hidden_state.shape[-1]
+        cut = sections(samples // CODEC_HOP)
+        if len(cut) == 1:
+            return whole(hidden_state)
+        out = []
+        for lo, hi, a, b in cut:
+            last = b == cut[-1][3]
+            frames = whole(hidden_state[..., lo * CODEC_HOP: samples if last else hi * CODEC_HOP])
+            out.append(frames[..., a - lo: None if last else b - lo])
+        return torch.cat(out, dim=-1)
+    encoder.forward = forward
+
+
 def load_peaframe(dev):
     import torch
     from transformers import PeAudioFrameLevelModel, PeAudioProcessor
@@ -127,6 +163,11 @@ def load_peaframe(dev):
     # text embedding (~95% relative error) and inflates the probabilities. Without it the port matches Meta's reference
     # (perception_models @ 3e352cc) to < 1e-4 (the bake-off's check, on the small and large models).
     model.text_model.final_norm = torch.nn.Identity()
+    codecs = [module for name, module in model.named_modules() if name.endswith("dac_encoder")]
+    if len(codecs) != 1 or model.config.audio_config.dac_config.hop_length != CODEC_HOP:
+        raise NodeError("internal", f"PE-A-Frame has {len(codecs)} codec encoders with a hop of "
+                                    f"{model.config.audio_config.dac_config.hop_length} samples, not one of {CODEC_HOP}")
+    codec_in_sections(codecs[0])
     return model.to(dev).eval(), PeAudioProcessor.from_pretrained(path)
 
 

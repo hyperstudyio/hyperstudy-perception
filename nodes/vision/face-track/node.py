@@ -23,9 +23,10 @@ from functools import partial
 
 import numpy as np
 
-from perception_node import Node, NodeError
+from perception_node import GB, Node, NodeError
 import face_detail
 import pyfeat_raw
+import sizing
 from frames import crop_pixels, longest_side, save_crop, width
 from loader import decode_workers
 from thumbnails import QUALITY_PX, choose, shortlist
@@ -55,8 +56,19 @@ with Node() as node:
         raise NodeError("input", str(e)) from None
 
     t0 = time.time()
-    detector = Detectorv2(device=device)
-    fex = detector.detect(str(video), data_type="video", skip_frames=max(1, round(fps / c["fps"])), batch_size=c["batch_size"],
+    node.keep_to_gpu_booking()   # the card it was given, and no more: a booking smaller than the card holds too
+    # the batch, and the faces a pass, from the frame's size and the kind of device alone (sizing.py: the same on every
+    # machine a result is cached for); a device with less memory than they need is told so, not given other sizes
+    size = media["width"], media["height"]
+    batch, faces_a_pass = sizing.frames(device, *size, c["batch_size"]), sizing.faces(device)
+    budget, need = node.gpu_budget(), sizing.needs_gb(device, *size, batch, faces_a_pass)
+    if budget is not None and need is not None and need * GB > budget:
+        raise NodeError("resources", f"{batch} frames of {size[0]}x{size[1]} in a batch need about {need:.1f} GB of GPU "
+                                     f"memory and this run has {budget / GB:.1f} GB to fill: lower batch_size (now "
+                                     f"{c['batch_size']}), or run it on a device with more memory")
+    detector = Detectorv2(device=device, face_batch_size=faces_a_pass)
+    sizes = sizing.record(batch, faces_a_pass)
+    fex = detector.detect(str(video), data_type="video", skip_frames=max(1, round(fps / c["fps"])), batch_size=batch,
                           num_workers=workers, pin_memory=device == "cuda")
     detect_s = round(time.time() - t0, 1)
     node.model("py-feat Detectorv2 (RetinaFace + multitask)", licence_mode="academic-only", source="hf://py-feat",
@@ -128,8 +140,10 @@ with Node() as node:
 
     detail_columns = face_detail.LANDMARKS + aus + face_detail.EMOTIONS + face_detail.OTHER
     try:
-        detail = face_detail.side_file([[(r["t"], fex.loc[r["index"], detail_columns]) for r in t["rows"]] for t in tracks], aus)
-        mesh = face_detail.mesh_file([[(r["t"], fex.loc[r["index"], face_detail.MESH].tolist()) for r in t["rows"]] for t in tracks])
+        # each group of columns picked once, then a row at a time (face_detail.picked: why not both at once)
+        detail_rows, mesh_rows = face_detail.picked(fex, detail_columns), face_detail.picked(fex, face_detail.MESH)
+        detail = face_detail.side_file([[(r["t"], detail_rows.loc[r["index"]]) for r in t["rows"]] for t in tracks], aus)
+        mesh = face_detail.mesh_file([[(r["t"], mesh_rows.loc[r["index"]].tolist()) for r in t["rows"]] for t in tracks])
         # the vectors tracking.py clustered on (detection_rows read them from py-feat's Identity_1 ... Identity_512)
         embeddings = face_detail.embeddings_file([[(r["t"], r["embedding"].tolist()) for r in t["rows"]] for t in tracks])
     except ValueError as e:   # a value JSON cannot hold (NaN)
@@ -144,9 +158,10 @@ with Node() as node:
     left_out = untracked(fex, fps)
 
     def values_of(labels, columns):
-        """py-feat's values for these rows, a row group at a time (never a copy of a film's worth at once)."""
+        """py-feat's values for these rows, a row group at a time (never a copy of a film's worth at once: the rows
+        are taken first, as rows and columns asked for together copy the columns of every row, face_detail.picked)."""
         for at in range(0, len(labels), pyfeat_raw.ROW_GROUP_ROWS):
-            yield from fex.loc[labels[at:at + pyfeat_raw.ROW_GROUP_ROWS], columns].to_numpy(np.float64)
+            yield from fex.loc[labels[at:at + pyfeat_raw.ROW_GROUP_ROWS]].loc[:, columns].to_numpy(np.float64)
 
     sample_values = values_of([tracks[k]["rows"][j]["index"] for _, k, j in sample_order], pyfeat_raw.flat(pyfeat_raw.sample_columns()))
     untracked_values = values_of([index for index, *_ in left_out], pyfeat_raw.flat(pyfeat_raw.untracked_columns(aus)))
@@ -163,7 +178,7 @@ with Node() as node:
     pairs = [{**p, "a": f"person:{p['a']}", "b": f"person:{p['b']}"} for p in person_pairs(tracks, labels, names)]
     node.write_json("faces", "faces.json", {
         "layer": "faces", "schema_version": "0.1.0",
-        "producer": node.producer(timings={"detect_s": detect_s, "thumbnails_s": thumbnails_s, "crops_s": crops_s}, device=device),
+        "producer": node.producer(timings={"detect_s": detect_s, "thumbnails_s": thumbnails_s, "crops_s": crops_s}, device=device, sizing=sizes),
         "sample_fps": c["fps"], "angles": face_detail.ANGLES,
         "people": people, "tracks": out_tracks, "person_pairs": pairs, "detail": face_detail.reference(),
         "mesh": face_detail.mesh_reference(), "embeddings": face_detail.embeddings_reference(),

@@ -459,10 +459,13 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
     had = json.loads(record(run).read_text())
     if "copy" not in had:   # the copy it started with: status, attach and fetch call it (Remote.use_copy_of)
         record(run).write_text(json.dumps({**had, "copy": remote.copy, "interpreter": remote.interpreter}))
-    for name in graph.spec.inputs:
-        remote.send_input(Path(mine["inputs"][name]), inputs[name]["sha256"], run, name)
     # nothing of this machine's paths: each input is named by its sha256 and file name (remote_coordinator.with_inputs)
     sent = {**doc, "inputs": {k: {**v, "uri": inputs[k]["filename"]} for k, v in doc["inputs"].items()}}
+    if not had.get("start_sent"):   # a run not yet there: could it start? asked before the video is sent, not after
+        remote.call("check", data=json.dumps({"graph": sent, "allow_uploads": allow_uploads, "nodes": remote.nodes,
+                                              "allow_downloads": allow_downloads, "keys": keys, "hf_account": account}).encode())
+    for name in graph.spec.inputs:
+        remote.send_input(Path(mine["inputs"][name]), inputs[name]["sha256"], run, name)
     spec = {"run": run, "graph": sent, "inputs": inputs, "allow_uploads": allow_uploads, "allow_downloads": allow_downloads,
             "nodes": remote.nodes, "keys": keys, "hf_account": account,
             # the host's retention, for the runs coordinated there (remote_coordinator.prune)

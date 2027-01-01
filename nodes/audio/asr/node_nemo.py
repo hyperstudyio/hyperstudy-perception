@@ -14,6 +14,7 @@ parakeet-mlx decodes NeMo's 669 tokens exactly, with confidences within 6e-4 for
 import os
 import time
 
+import pieces
 import nemo_tokens
 import raw_tokens
 from perception_node import Node, NodeError
@@ -29,26 +30,29 @@ with Node() as node:
 
     model_id = node.config["model"]
     device = nemo_model.device_for(node.accelerator)
+    node.keep_to_gpu_booking()
     t0 = time.time()
     model = nemo_model.load(model_id, device)
     rate = int(model.cfg.preprocessor.sample_rate)
     samples = read_wav(node.input("audio"), rate)
     if len(samples) < int(model.cfg.preprocessor.window_stride * rate):
         raise NodeError("input", f"the audio has {len(samples)} samples: too short to transcribe")
-    if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
-    out = nemo_model.transcribe(model, samples, device)
-    seconds = round(time.time() - t0, 1)
-    node.model(nemo_model.REPO, licence_mode="commercial-ok", source=nemo_model.SOURCE, revision=nemo_model.REVISION,
-               licence="CC-BY-4.0")
-
+    # a recording longer than a piece in pieces between its pauses (pieces.py): a pass for each
+    parts = pieces.cuts(samples, rate, node.config["piece_seconds"])
     try:
-        ratio = nemo_tokens.time_ratio(out["subsampling_factor"], out["sample_rate"], out["window_stride"])
-        tokens = nemo_tokens.tokens(out["ids"], out["frames"], out["durations"], out["confidences"], out["vocabulary"],
-                                    ratio, out["durations_allowed"])
+        heard = []
+        for start, end in parts:
+            out = nemo_model.transcribe(model, samples[start:end], device)
+            ratio = nemo_tokens.time_ratio(out["subsampling_factor"], out["sample_rate"], out["window_stride"])
+            heard.append((start / rate, nemo_tokens.tokens(out["ids"], out["frames"], out["durations"], out["confidences"],
+                                                           out["vocabulary"], ratio, out["durations_allowed"])))
+        tokens = pieces.joined(heard)
         words, rows = raw_tokens.to_words(nemo_tokens.sentences(tokens))
     except ValueError as e:   # a hypothesis that is not one entry per token, or a confidence that is not finite
         raise NodeError("internal", f"NeMo's output: {e}") from None
+    seconds = round(time.time() - t0, 1)
+    node.model(nemo_model.REPO, licence_mode="commercial-ok", source=nemo_model.SOURCE, revision=nemo_model.REVISION,
+               licence="CC-BY-4.0")
     words = [{**w, "voice": None} for w in words]
     raw_tokens.write(node.path("tokens", "transcript_tokens.parquet"), rows,
                      raw_tokens.NEMO_CONFIDENCE.format(device=device.type))
@@ -58,8 +62,7 @@ with Node() as node:
         "producer": node.producer(timings={"seconds": seconds}, device=device.type),
         "voices": [], "words": words, "utterances": utterances(words, shots),
         "raw": {"tokens": {"file": raw_tokens.FILE, "format": "parquet", "description": raw_tokens.DESCRIPTION}}})
-    usage = {"audio_seconds": round(words[-1]["end"], 1) if words else 0, "words": len(words), "tokens": len(rows)}
+    usage = {"audio_seconds": round(words[-1]["end"], 1) if words else 0, "words": len(words), "tokens": len(rows), "pieces": len(parts)}
     if device.type == "cuda":
         usage["gpu"] = torch.cuda.get_device_name(device)
-        usage["peak_gpu_gb"] = round(torch.cuda.max_memory_allocated(device) / 2**30, 2)
     node.usage(**usage)
