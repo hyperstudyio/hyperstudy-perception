@@ -470,11 +470,26 @@ def carried_on_by(store: Store, run_from: str, run: str) -> None:
         row = db.execute("SELECT status, continued_by FROM runs WHERE id=?", (run_from,)).fetchone()
         if row is None:
             raise RemoteError(f"this machine's store has no run {run_from}")
-        if row["continued_by"] not in (None, run):
+        if row["continued_by"] not in (None, run) and stands(store, row["continued_by"]):
             raise RemoteError(carried_on_already(run_from, row["continued_by"]))
         if row["status"] == "running":
             raise RemoteError(f"run {run_from} is still running here")
         db.execute("UPDATE runs SET continued_by=? WHERE id=?", (run, run_from))
+
+
+def stands(store: Store, by: str) -> bool:
+    """Whether the run that carries another on is still one to continue in its place: it is in this store (fetched),
+    or it may be on its host. Not one whose start was never sent, one whose pod was deleted with the run never
+    fetched (evicted, or past its deadline), or one its host has said it no longer has (cli._run_lost): those are lost,
+    and the run they were to carry on can be carried on again (review of #68: it could not, short of editing the
+    store)."""
+    if store.db.execute("SELECT 1 FROM runs WHERE id=?", (by,)).fetchone():
+        return True
+    try:
+        had = json.loads(record(by).read_text())
+    except (OSError, ValueError):
+        return False
+    return bool(had.get("start_sent")) and not (had.get("pod") or {}).get("deleted") and not had.get("lost")
 
 
 def carried_on_already(run_from: str, by: str) -> str:
@@ -483,15 +498,18 @@ def carried_on_already(run_from: str, by: str) -> str:
     except (OSError, ValueError):
         host = None
     return (f"run {run_from} was carried on as run {by}" + (f" on {host}" if host else "") + ": that is the run to continue"
-            + (f" (or to ask for again: perception remote continue {host} {run_from} --run-id {by})" if host else ""))
+            + (f" (perception remote fetch {host} {by} brings it here; asked for again: perception remote continue "
+               f"{host} {run_from} --run-id {by})" if host else ""))
 
 
 def finished_steps(store: Store, run_from: str, graph: Graph, registry) -> dict[str, dict]:
     """The steps of `graph` that a run of this store's has finished, for a run carried on elsewhere (`remote continue`):
     node -> {outputs (this store's artifacts), task (its row)}. A step is one only if it is the same step (its node and
     version, its settings, what it reads) reading the same things: the same graph inputs by their hashes, and steps that
-    are themselves finished ones. So a setting changed since makes that step, and every step after it, run again.
-    Where it ran does not matter: the run carried on keeps it as the run it came from had it."""
+    are themselves finished ones. Today `graph` is the run's own (cli._graph_to_continue), so its steps are the same
+    by construction and what can differ is an input (its file changed since, or gone); the step comparison is kept for
+    a graph given any other way. Where it ran does not matter: the run carried on keeps it as the run it came from
+    had it."""
     from .ir import GraphError
     from .scheduler import Coordinator
     coord = Coordinator(store, registry, [])
@@ -620,6 +638,7 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
         record(run).write_text(json.dumps({**had, **mine, **({"continues": continues, "seeded": given} if continues else {})}))
         if continues:
             inherit_kept(Store(home()), continues, run, [n for n in graph.nodes if n not in finished])
+    starting(run)
     remote.copy, remote.interpreter   # the copy and its environment before the video: a host that cannot run it gets no clip
     had = json.loads(record(run).read_text())
     if "copy" not in had:   # the copy it started with: status, attach and fetch call it (Remote.use_copy_of)
@@ -666,10 +685,7 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
     had = json.loads(record(run).read_text())
     # from here the run may be going there, answered or not (a pod's --run-id: review of #53); not answered yet, as a
     # resume's start may find the run gone from there and make it again (review of #55)
-    # (started_since_import: what this store has of the run is from before this start, until the next import of it:
-    # `continue` here waits for that, review of #67)
-    record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k != "start_answered"}, "start_sent": True,
-                                       "started_since_import": True}))
+    record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k != "start_answered"}, "start_sent": True}))
     try:
         got = remote.call("start", data=data)
     except RemoteError as e:
@@ -871,7 +887,25 @@ def started_since_import(run: str) -> str | None:
         had = json.loads(record(run).read_text())
     except (OSError, ValueError):
         return None
-    return str(had.get("host") or "its host") if had.get("started_since_import") else None
+    if "started_since_import" in had:
+        since = had["started_since_import"]
+    else:
+        # a record from before this was kept: a run whose start was sent may have been started again since its last
+        # import, unless it has nowhere to run (its pod deleted). One fetch settles it (an import writes the answer)
+        since = bool(had.get("start_sent")) and not (had.get("pod") or {}).get("deleted")
+    return str(had.get("host") or "its host") if since else None
+
+
+def starting(run: str) -> None:
+    """A start of RUN on its host is under way, from before anything of it is sent (the copy, the video: minutes) until
+    the next import of the run: `continue` here is refused meanwhile (started_since_import). And a run carried on here
+    is not started there. Each is decided holding the run's import lock, as `continue` decides (cli.cmd_continue), so
+    of a start and a continue asked at once one finds the other (review of #67)."""
+    with importing(run):
+        here = Store(home()).db.execute("SELECT continued_here FROM runs WHERE id=?", (run,)).fetchone()
+        if here and here["continued_here"]:
+            raise RemoteError(f"run {run} was carried on on this machine (perception continue): it is no longer its host's to resume")
+        record(run).write_text(json.dumps({**json.loads(record(run).read_text()), "started_since_import": True}))
 
 
 @contextlib.contextmanager

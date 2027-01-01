@@ -431,6 +431,7 @@ def cmd_continue(args):
         # it would go on here: a run that stopped short, each step left with a place to run, the keys it needs, and
         # leave to send what it sends (Plan.ok, of the steps left)
         by = coord.store.db.execute("SELECT continued_by FROM runs WHERE id=?", (args.run_id,)).fetchone()["continued_by"]
+        by = by if by and remote_run.stands(coord.store, by) else None
         doc["ok"] = status in ("failed", "canceled") and not by and all(
             n.where and not n.missing_secrets and (p.allow_uploads or n.cached or not n.upload_to) for n in p.nodes if n.id not in done)
         if args.json:
@@ -442,7 +443,12 @@ def cmd_continue(args):
     after = last_event(coord.store, args.run_id)
     from .scheduler import LeaseHeld
     try:
-        coord.carry_on(args.run_id)
+        # holding the run's import lock, as a start of it on its host does to say it is starting (remote_run.starting):
+        # of the two asked at once, one finds the other
+        with remote_run.importing(args.run_id):
+            if there := remote_run.started_since_import(args.run_id):
+                raise ValueError(f"run {args.run_id} is being started on {there}")
+            coord.carry_on(args.run_id)
         if args.allow_uploads:   # only for a run this carries on: one refused (still running elsewhere) is as it was
             coord.allow_uploads(args.run_id)
     except GraphError as e:   # a step's node is gone or changed since: the run's graph no longer compiles here
@@ -987,7 +993,7 @@ def cmd_remote(args):
             run_id = args.run_id or new_run_id()
             if continues:   # carried on once (review of #68): refused now, before a plan is shown or a pod made for it
                 by = Store(home()).db.execute("SELECT continued_by FROM runs WHERE id=?", (continues,)).fetchone()["continued_by"]
-                if by and by != run_id:
+                if by and by != run_id and remote_run.stands(Store(home()), by):
                     return problem(remote_run.carried_on_already(continues, by))
             if on_pod:
                 # a run whose pod is gone (fetched, canceled) has ended: another pod would run every step again (review of #53)
@@ -1360,7 +1366,11 @@ def _run_lost(e, run_id: str) -> bool:
     if not (getattr(e, "answer", None) or {}).get("no_run"):
         return False
     try:
-        return bool(json.loads(remote_run.record(run_id).read_text()).get("start_answered"))
+        had = json.loads(remote_run.record(run_id).read_text())
+        if had.get("start_answered") and not had.get("lost"):
+            # kept: a run it was to carry on is free to be carried on again (remote_run.stands)
+            remote_run.record(run_id).write_text(json.dumps({**had, "lost": True}))
+        return bool(had.get("start_answered"))
     except (OSError, ValueError):
         return False
 

@@ -233,7 +233,10 @@ class Coordinator:
             self.not_held(db, run_id)
             by = db.execute("SELECT continued_by FROM runs WHERE id=?", (run_id,)).fetchone()["continued_by"]
             if by:   # carried on elsewhere already (`remote continue`): its steps left, and its cap, are that run's
-                raise ValueError(f"run {run_id} was carried on as run {by}: that is the run to continue")
+                from . import remote_run
+                if remote_run.stands(self.store, by):
+                    raise ValueError(remote_run.carried_on_already(run_id, by))
+                db.execute("UPDATE runs SET continued_by=NULL WHERE id=?", (run_id,))   # that run was lost: this one is as it was
             # (continued_here: from here the run is this store's own, whatever a host it came from says of it:
             # remote_run.import_run leaves it as it is)
             if db.execute("UPDATE runs SET status='running', finished_at=NULL, continued_here=1 WHERE id=? AND status IN ('failed','canceled')",

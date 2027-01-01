@@ -481,8 +481,20 @@ def test_a_run_is_carried_on_once(tmp_path, lab, capsys):
     [plan] = of(out, "plan")
     assert code == 1 and plan["ok"] is False and plan["continued_by"] == run
     assert (len(executions(Path(rec), "b")), len(starts(tmp_path))) == (ran, sent)
+    # lost (its pod deleted with it never fetched, or its host says it has no such run): the first is as it was
+    mac = Store(tmp_path / "mac")
+    path = remote_run.record(run)
+    had = json.loads(path.read_text())
+    assert remote_run.stands(mac, run)
+    for lost in ({"pod": {"deleted": True}}, {"lost": True}):
+        path.write_text(json.dumps({**had, **lost}))
+        assert not remote_run.stands(mac, run)
+        code, out = perception(capsys, "continue", first, "--dry-run")
+        assert "continued_by" not in of(out, "plan")[0]
+    path.write_text(json.dumps(had))
     # the run that carried it on is the one to continue: fetched, and finished here
     code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert remote_run.stands(mac, run)
     (tmp_path / "mended").write_text("")
     code, out = perception(capsys, "continue", run)
     assert code == 0 and of(out, "run.finished")[-1]["status"] == "succeeded", out
@@ -1600,6 +1612,35 @@ def test_a_run_started_again_on_its_host_is_not_carried_on_here_until_it_is_fetc
     code, out = perception(capsys, "remote", "fetch", "lab", run)
     code, out = perception(capsys, "continue", run)           # fetched: carried on here (where b runs once more)
     assert of(out, "run.finished") and len(executions(Path(rec), "b")) == ran + 1, out
+
+
+def test_a_start_under_way_and_a_continue_here_find_each_other(tmp_path, lab, capsys):
+    """Review of #67: the start said so only once its copy and video were there (minutes), and a continue here in
+    that time went ahead beside it. Now it says so before anything is sent, holding the lock the continue holds."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec, fail="input", fail_until=1)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert remote_run.started_since_import(run) is None
+    remote_run.starting(run)                                   # as a start does first
+    assert remote_run.started_since_import(run) == "lab"
+    code, out = perception(capsys, "continue", run)
+    assert code == 1 and "since it was last fetched" in str(of(out, "error")[0]["problems"]), out
+    # a record from before this was kept says nothing: a run that may be going there is fetched first, and one with
+    # nowhere to run (its pod deleted) is not held up
+    path = remote_run.record(run)
+    had = {k: v for k, v in json.loads(path.read_text()).items() if k != "started_since_import"}
+    path.write_text(json.dumps(had))
+    assert remote_run.started_since_import(run) == "lab"
+    path.write_text(json.dumps({**had, "pod": {"deleted": True}}))
+    assert remote_run.started_since_import(run) is None
+    path.write_text(json.dumps({**had, "started_since_import": False}))
+    # and the other way: carried on here, a start of it there stops before anything is sent
+    Store(tmp_path / "mac").db.execute("UPDATE runs SET continued_here=1 WHERE id=?", (run,)).connection.commit()
+    with pytest.raises(remote_run.RemoteError, match="carried on on this machine"):
+        remote_run.starting(run)
+    assert remote_run.started_since_import(run) is None
 
 
 def test_a_hosts_events_do_not_make_a_run_this_stores_own(tmp_path, lab, capsys):
