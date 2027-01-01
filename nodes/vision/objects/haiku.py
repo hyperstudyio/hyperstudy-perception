@@ -138,15 +138,16 @@ def spent(tokens_in: int, tokens_out: int) -> float:
     return round((tokens_in * PRICE_PER_MTOK[0] + tokens_out * PRICE_PER_MTOK[1]) / 1e6, 4)
 
 
-NAMES_A_CALL = 400   # names classed in one call: a reply of ~10k tokens, whatever the video's length
-REPLY_ROOM = 12000   # tokens a reply may take beyond its answer: Haiku 5.5 thinks by default, and max_tokens counts it
+NAMES_A_CALL = 400   # names classed in one call: a reply's length is bounded, whatever the video's length
+NAME_TOKENS = 100    # a name's share of its call's ceiling: its entry (~25 tokens) and the thinking spent on it
 
 
 def name_classes_max_tokens(n_names: int) -> int:
-    """The ceiling on a name classification's reply: its answer (an entry is ~25 tokens; 40 a name allows for long
-    ones) and room to think. A ceiling costs nothing, and one set for the answer alone cut off a 45-minute video's
-    vocabulary after every shot was captioned (the reply's thinking counts too)."""
-    return REPLY_ROOM + 40 * n_names
+    """The ceiling on one name classification call: the bake-off's 4000 tokens and NAME_TOKENS a name. Haiku 5.5 thinks
+    by default and max_tokens counts it, so a ceiling for the answer alone (40 a name) cut off a 45-minute video's
+    names after every shot was captioned. The ceiling is also the most the call can cost, which the steps' estimates
+    reserve (their manifests' cost: NAME_TOKENS a name, 8 names a shot at most)."""
+    return 4000 + NAME_TOKENS * n_names
 
 
 def name_batches(names: list[str]) -> list[list[str]]:
@@ -205,7 +206,7 @@ class Haiku:
         self.client = anthropic.Anthropic(api_key=api_key)
         self.spend = spend
 
-    def ask(self, content: list, schema: dict, max_tokens: int = 8000):
+    def ask(self, content: list, schema: dict, max_tokens: int = 1000):
         import anthropic
         request = dict(model=MODEL, max_tokens=max_tokens, messages=[{"role": "user", "content": content}],
                        output_config={"effort": "medium", "format": {"type": "json_schema", "schema": schema}})
@@ -241,4 +242,4 @@ class Haiku:
         for k, strip in enumerate(strips, 1):
             content += [{"type": "text", "text": f"view {k}"}, jpeg_block(strip)]
         content.append({"type": "text", "text": verify_instructions(label, len(strips))})
-        return self.ask(content, VERIFY_SCHEMA, max_tokens=REPLY_ROOM)["views"]
+        return self.ask(content, VERIFY_SCHEMA, max_tokens=4000)["views"]

@@ -11,7 +11,8 @@ import pytest
 
 from budget import GB, segment_bytes, shot_frame_count, too_long
 from conftest import level
-from haiku import NAMES_A_CALL, NAMES_INSTRUCTIONS, Haiku, name_batches, name_classes_max_tokens, reply_json
+from haiku import (MAX_OBJECTS, NAME_TOKENS, NAMES_A_CALL, NAMES_INSTRUCTIONS, Haiku, name_batches, name_classes_max_tokens,
+                   reply_json, spent)
 from perception_node import NodeError
 from shot_frames import shot_frames
 
@@ -38,13 +39,28 @@ def test_a_refusal_is_the_inputs():
 
 
 def test_the_name_classification_has_room_for_every_name_and_for_thinking():
-    """About 40 tokens a name (an entry is ~25) and room to think besides: Haiku 5.5 thinks by default and max_tokens
-    counts it, which cut off a 45-minute video's names when the ceiling was the answer's alone."""
+    """The bake-off's 4000 tokens and 100 a name: an entry is ~25, and the rest is the thinking Haiku 5.5 does by
+    default, which max_tokens counts (40 a name, the answer's alone, cut off a 45-minute video's names)."""
+    assert name_classes_max_tokens(0) == 4000
     for n in (27, 150, NAMES_A_CALL):
-        assert name_classes_max_tokens(n) >= 40 * n + 12000
+        assert name_classes_max_tokens(n) == 4000 + 100 * n
     assert name_classes_max_tokens(NAMES_A_CALL) <= 128000   # what the model can return at all
     entry = json.dumps({"name": "yellow cardigan", "family": "upper-body clothing", "kind": "individual", "worn": True})
     assert len(entry) / 3 < 40   # well under 40 tokens, at ~3 characters a token
+
+
+def test_the_steps_estimates_reserve_what_the_name_calls_can_cost():
+    """A call's ceiling is the most it can cost, and a step's estimate is what the run's cap is checked against before
+    it starts: the two are kept together. Shot captions with objects: a shot's caption (under $0.003 on Haiku at its
+    4000 tokens) and its 8 names at most, under the $0.004 a shot its manifest reserves; the first 4000 tokens of the
+    name calls are the one call's it always reserved."""
+    import re
+    from pathlib import Path
+    manifest = (Path(__file__).resolve().parents[2] / "vlm" / "shot-captions-objects" / "manifest.yaml").read_text()
+    a_shot = spent(0, MAX_OBJECTS * NAME_TOKENS)
+    captions = float(re.search(r"^cost: \{usd: \{claude-haiku-5-5: ([0-9.]+),", manifest, re.M).group(1))
+    assert 0.003 + a_shot <= captions
+    assert -(-1000 // NAMES_A_CALL) * 4000 <= 1000 * NAME_TOKENS   # a long video's extra calls: less than its names' share
 
 
 def test_a_long_vocabulary_is_classed_in_calls_of_a_fixed_size_that_share_their_families():
