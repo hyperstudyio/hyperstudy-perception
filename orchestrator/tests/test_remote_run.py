@@ -1338,6 +1338,24 @@ def test_a_start_under_way_and_a_continue_here_find_each_other(tmp_path, lab, ca
     assert remote_run.started_since_import(run) == "lab"
     code, out = perception(capsys, "continue", run)
     assert code == 1 and "since it was last fetched" in str(of(out, "error")[0]["problems"]), out
+    # a start that sent nothing (the host out of reach) leaves it as it was: fetched, and to be carried on here
+    remote_run.not_started(run)
+    assert remote_run.started_since_import(run) is None and "started_before" not in json.loads(remote_run.record(run).read_text())
+    hosts = tmp_path / "mac" / "hosts.json"
+    kept = hosts.read_text() if hosts.exists() else None
+    real = remote_run.Remote.copy
+    try:
+        remote_run.Remote.copy = property(lambda self: (_ for _ in ()).throw(remote_run.RemoteError("lab cannot be reached")))
+        code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads", "--run-id", run)
+    finally:
+        remote_run.Remote.copy = real
+    assert code == 1 and remote_run.started_since_import(run) is None, out
+    # one that was sent and never fetched, on a host gone for good: said so, it is carried on as it is here
+    remote_run.starting(run)
+    code, out = perception(capsys, "continue", run, "--not-fetched", "--dry-run")
+    assert of(out, "plan") and not of(out, "error"), out
+    remote_run.not_started(run)
+    remote_run.starting(run)
     # a record from before this was kept says nothing: a run that may be going there is fetched first, and one with
     # nowhere to run (its pod deleted) is not held up
     path = remote_run.record(run)

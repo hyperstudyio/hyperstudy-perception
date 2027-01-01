@@ -437,8 +437,19 @@ def record_conflict(run: str, mine: dict) -> str | None:
     return None
 
 
-def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, str], allow_uploads: bool,
-          allow_downloads: bool, linger_s: float | None = None) -> dict:
+def start(remote: Remote, run: str, *args, **kwargs) -> dict:
+    """_start, and a start that stops before anything of it reached the host's coordinator (the host out of reach, its
+    copy or the video not sent) leaves the run as it was for `continue` here (starting: review of #67)."""
+    try:
+        return _start(remote, run, *args, **kwargs)
+    except BaseException:
+        if not remote.start_sent:
+            not_started(run)
+        raise
+
+
+def _start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, str], allow_uploads: bool,
+           allow_downloads: bool, linger_s: float | None = None) -> dict:
     """Send what the run needs (module docstring, steps 1-4) and start it there: the host's answer. `linger_s`: the
     host is a pod made for the run, removed this long after the run ends (pod_run.py)."""
     declared = {s for n in graph.nodes.values() for s in (*n.manifest.secrets, *n.manifest.download_secrets)}
@@ -690,7 +701,25 @@ def starting(run: str) -> None:
         here = Store(home()).db.execute("SELECT continued_here FROM runs WHERE id=?", (run,)).fetchone()
         if here and here["continued_here"]:
             raise RemoteError(f"run {run} was carried on on this machine (perception continue): it is no longer its host's to resume")
-        record(run).write_text(json.dumps({**json.loads(record(run).read_text()), "started_since_import": True}))
+        had = json.loads(record(run).read_text())
+        # (what it said before: a start that sends nothing puts it back, not_started)
+        record(run).write_text(json.dumps({**had, "started_since_import": True,
+                                           "started_before": had.get("started_since_import")}))
+
+
+def not_started(run: str) -> None:
+    """The start under way sent nothing to the host's coordinator: the run stands there as it stood, and the record
+    says of it what it said before (starting)."""
+    with importing(run):
+        try:
+            had = json.loads(record(run).read_text())
+        except (OSError, ValueError):
+            return
+        if "started_before" not in had:
+            return
+        before = had.pop("started_before")
+        had.pop("started_since_import", None)
+        record(run).write_text(json.dumps({**had, **({} if before is None else {"started_since_import": before})}))
 
 
 @contextlib.contextmanager
