@@ -207,9 +207,13 @@ def test_the_replies_a_runs_steps_kept_there_come_back_with_it_even_when_it_fail
     for elsewhere in (root / "kept" / run_id / "nobody", root / "kept" / "another-run" / "b"):
         elsewhere.mkdir(parents=True)
         (elsewhere / paid).write_text('{"reply":1}')
+    # the host's word for the run's cap is not taken: carried on here, the run spends under the cap it was given here
+    given = Store(root).db.execute("SELECT max_cost_usd FROM runs WHERE id=?", (run_id,)).fetchone()[0]
+    Store(root).db.execute("UPDATE runs SET max_cost_usd=9999 WHERE id=?", (run_id,))
     code, out = perception(capsys, "remote", "fetch", "lab", run_id)
     assert not of(out, "error"), out
     mac = tmp_path / "mac"
+    assert Store(mac).db.execute("SELECT max_cost_usd FROM runs WHERE id=?", (run_id,)).fetchone()[0] == given != 9999
     assert not (mac / "kept").exists()
     assert sorted(p.relative_to(mac / "kept-from").as_posix() for p in (mac / "kept-from").rglob("*") if not p.is_dir()) == \
         [f"lab/{run_id}/b/{paid}"]
@@ -261,6 +265,9 @@ def test_a_kept_reply_the_host_names_anywhere_but_its_runs_folder_is_refused():
             "tasks": [{"node_id": "a", "attempt": 1, "state": "failed", "cost_usd": 0.0, "gpu_vram_gb": 0.0}]}
     assert remote_run.checked({**dump, "kept": [f"kept/r/a/{hex64}.json"]}, "r", graph)["kept"] == [f"kept/r/a/{hex64}.json"]
     assert remote_run.checked(dump, "r", graph)["kept"] == []   # a host whose pipeline keeps none
+    for spent in (-5.0, float("inf"), float("nan")):   # what it spent counts against the cap when carried on here
+        with pytest.raises(remote_run.RemoteError, match="spent_usd"):
+            remote_run.checked({**dump, "run": {**dump["run"], "spent_usd": spent}}, "r", graph)
     for bad in (f"kept/other/a/{hex64}.json", f"kept/r/b/{hex64}.json", f"kept/r/a/../a/{hex64}.json", "kept/r/a/notes.json",
                 f"objects/{hex64}.json", f"/etc/{hex64}.json", 7):
         with pytest.raises(remote_run.RemoteError, match="kept reply"):

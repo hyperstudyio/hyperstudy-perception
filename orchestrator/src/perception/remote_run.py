@@ -654,6 +654,9 @@ def checked(dump: dict, run: str, graph: Graph) -> dict:
     if len(kept) > MOST_KEPT:
         raise RemoteError(f"the host names {len(kept)} kept replies, more than a run's steps make")
     run_row = {f: _number(r.get(f), f, none=f == "finished_at") for f in ("created_at", "finished_at", "max_cost_usd", "spent_usd")}
+    # what it says it spent counts against the run's cap when the run is carried on here: never less than nothing
+    if not (0 <= run_row["spent_usd"] < float("inf")):
+        raise RemoteError("the host's spent_usd is not an amount spent")
     return {"run": {**run_row, "status": r["status"]}, "tasks": tasks, "logs": logs, "events": events, "kept": kept}
 
 
@@ -923,7 +926,9 @@ def import_run(store: Store, host: Host, run_id: str, graph: Graph, mine: dict, 
                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (run_id, graph.spec.pipeline, dumps(mine["graph_doc"]), mine.get("graph") or None,
                         dumps({k: a.to_json() for k, a in sources.items()}), r["status"], r["created_at"], r["finished_at"],
-                        r["max_cost_usd"], r["spent_usd"], 1))
+                        # the cap this machine gave the run (its record's graph), never the host's word for it: the
+                        # run carried on here (continue, rerun) spends under it
+                        graph.spec.policy.max_cost_usd, r["spent_usd"], 1))
         elif not rerun_here:
             db.execute("UPDATE runs SET status=?, finished_at=?, spent_usd=? WHERE id=?", (r["status"], r["finished_at"], r["spent_usd"], run_id))
         for node_id, t in dump["tasks"].items():
