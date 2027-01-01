@@ -52,15 +52,15 @@ def test_the_name_classification_has_room_for_every_name_and_for_thinking():
 def test_the_steps_estimates_reserve_what_the_name_calls_can_cost():
     """A call's ceiling is the most it can cost, and a step's estimate is what the run's cap is checked against before
     it starts: the two are kept together. Shot captions with objects: a shot's caption (under $0.003 on Haiku at its
-    4000 tokens) and its 8 names at most, under the $0.004 a shot its manifest reserves; the first 4000 tokens of the
-    name calls are the one call's it always reserved."""
+    4000 tokens) and its 8 names at most, under the $0.004 a shot its manifest reserves (each call's first 4000
+    tokens, one call for 400 names, are within what is left: a shot's share is 4000 * 8 / 400 tokens)."""
     import re
     from pathlib import Path
     manifest = (Path(__file__).resolve().parents[2] / "vlm" / "shot-captions-objects" / "manifest.yaml").read_text()
     a_shot = spent(0, MAX_OBJECTS * NAME_TOKENS)
     captions = float(re.search(r"^cost: \{usd: \{claude-haiku-5-5: ([0-9.]+),", manifest, re.M).group(1))
-    assert 0.003 + a_shot <= captions
-    assert -(-1000 // NAMES_A_CALL) * 4000 <= 1000 * NAME_TOKENS   # a long video's extra calls: less than its names' share
+    assert 0.003 + a_shot + spent(0, 4000 * MAX_OBJECTS // NAMES_A_CALL) <= captions
+    assert name_classes_max_tokens(NAMES_A_CALL) >= 2 * 19127   # twice what a call of 400 names was measured to take
 
 
 def test_a_long_vocabulary_is_classed_in_calls_of_a_fixed_size_that_share_their_families():

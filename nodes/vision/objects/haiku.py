@@ -12,8 +12,8 @@ vocabulary's rules changed (below). The names step (names.py) makes the first tw
    nouns, as SAM 3 grounds them: "track jacket" found nothing in 10 shots of two runs, "full-face helmet" nothing in
    16 and 15, "yellow overshirt" nothing in 9. Patterns, prints, hair and wigs are not objects ("daisy pattern" gave
    10 one-track objects, each a daisy on a cardigan; a man's curly hair became a "curly wig").
-2. name classes: one call over the clip's whole name list -> each name's family, kind (individual / lookalike) and
-   whether it is worn.
+2. name classes: the clip's whole name list, NAMES_A_CALL names a call (one call for a clip) -> each name's family, kind
+   (individual / lookalike) and whether it is worn. A later call is given the families of the earlier ones.
 3. crop check: per label, VERIFY_BATCH tracks a call, each track as three outlined moments side by side ->
    object / graphic / absent.
 
@@ -145,7 +145,9 @@ NAME_TOKENS = 100    # a name's share of its call's ceiling: its entry (~25 toke
 def name_classes_max_tokens(n_names: int) -> int:
     """The ceiling on one name classification call: the bake-off's 4000 tokens and NAME_TOKENS a name. Haiku 5.5 thinks
     by default and max_tokens counts it, so a ceiling for the answer alone (40 a name) cut off a 45-minute video's
-    names after every shot was captioned. The ceiling is also the most the call can cost, which the captions step's
+    names after every shot was captioned. Measured (2027-01-01, made-up names, effort medium, one call each): an
+    entry is 30 tokens, and a call took 1928 tokens for 27 names, 5854 for 100 and 19127 for 400 (48 to 71 a name; the
+    old ceiling was 18000 for 400); 400 more given the first call's 45 families took 18838 and made no new family. The ceiling is also the most the call can cost, which the captions step's
     estimate reserves (vlm.shot-captions-objects' cost: NAME_TOKENS a name, 8 names a shot at most)."""
     return 4000 + NAME_TOKENS * n_names
 
