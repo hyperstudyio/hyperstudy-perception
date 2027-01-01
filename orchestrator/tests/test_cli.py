@@ -2,6 +2,7 @@
 each with a protocol version, so the app never parses text meant for people."""
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -135,11 +136,36 @@ def test_a_canceled_run_is_carried_on_too(home, capsys):
     run = lines(capsys)[0]["run"]
     db = Store(home / "home").db                      # as a cancel leaves it: the run and what had not finished
     db.execute("UPDATE runs SET status='canceled' WHERE id=?", (run,))
-    db.execute("UPDATE tasks SET state='canceled' WHERE run_id=? AND node_id='b'", (run,))
+    # ... and, for a moment, the lease of the coordinator that was running it, which may not have seen the cancel yet:
+    # not carried on beside it (review of #67)
+    db.execute("UPDATE tasks SET state='canceled', lease_owner='another', lease_expires=? WHERE run_id=? AND node_id='b'",
+               (time.time() + 30, run))
+    db.commit()
+    assert cli("continue", run) == 1
+    [e] = lines(capsys)
+    assert e["type"] == "error" and "still held" in e["problems"][0]
+    assert db.execute("SELECT status FROM runs WHERE id=?", (run,)).fetchone()[0] == "canceled"   # as it was
+    db.execute("UPDATE tasks SET lease_expires=? WHERE run_id=? AND node_id='b'", (time.time() - 1, run))
     db.commit()
     assert cli("continue", run) == 0
     out = lines(capsys)
     assert out[-1]["status"] == "succeeded" and [e["node"] for e in out if e["type"] == "event" and e["kind"] == "task.started"] == ["b"]
+
+
+def test_a_run_whose_graph_no_longer_compiles_is_refused_as_json(home, capsys):
+    """Review of #67: a step's node gone since the run says so as an `error`, never a traceback."""
+    from perception.store import Store
+    g = graph(home, [work("a", home, fail="input", fail_until=1)])
+    assert cli("run", str(g)) == 1
+    run = lines(capsys)[0]["run"]
+    db = Store(home / "home").db
+    doc = json.loads(db.execute("SELECT graph FROM runs WHERE id=?", (run,)).fetchone()[0])
+    doc["nodes"][0]["uses"] = "test.gone@9.9.9"
+    db.execute("UPDATE runs SET graph=? WHERE id=?", (json.dumps(doc), run))
+    db.commit()
+    assert cli("continue", run) == 1
+    out = lines(capsys)
+    assert out and out[-1]["type"] in ("error", "graph") and "test.gone" in json.dumps(out[-1])
 
 
 def test_every_command_speaks_json(home, capsys):
