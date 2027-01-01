@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import shutil
 import os
 import re
 import stat
@@ -200,6 +201,11 @@ class Coordinator:
         if from_node not in graph.nodes:
             raise KeyError(f"run {run_id} has no node {from_node}")
         reset = {from_node} | graph.descendants(from_node)
+        if not use_cache:
+            # run whatever the cache holds: and whatever replies its earlier attempts (here, or on a host the run came
+            # back from) kept, which would answer its calls as the cache would its whole (review of #66)
+            for kept in (self.store.root / "kept", *(self.store.root / "kept-from").glob("*")):
+                shutil.rmtree(kept / run_id / from_node, ignore_errors=True)
         with self.store.tx() as db:
             for node_id in reset:
                 db.execute("""UPDATE tasks SET state='pending', first_attempt=attempt+1, cache_key=NULL, runner=NULL, lease_owner=NULL,
@@ -489,6 +495,7 @@ class Coordinator:
             "out_dir": str(placement.backend.output_dir(attempt_dir)), "secrets": m.secrets,
             # the replies its attempts paid for, kept between them (a step of many paid calls: perception_node.keep)
             "keep_dir": (lambda d: str(d) if d else None)(placement.backend.keep_dir(self.store.root, run_id, node.id)),
+            "kept_from": placement.backend.kept_from(self.store.root, run_id, node.id),
             "producer": {"stage": m.stage or m.id, "stage_version": m.version, "models": [x.model_dump(exclude={"size_gb", "gated", "envs"}) for x in m.models_for(placement.runner)]},
         }
         (attempt_dir / "request.json").write_text(json.dumps(request, indent=1))
@@ -567,6 +574,11 @@ class Coordinator:
         # where it was made, with the result: its identity names no machine (Backend.identity), so a cache hit
         # elsewhere (the same lab server under another name, a pod) still says where it came from
         ran_on = {"place": t["runner"], "title": backend.title, "platform": backend.probe_capabilities().platform}
+        # replies it used that another machine paid for (a run that failed there, carried on here): that machine's word,
+        # so the result says so and is no cache entry of this machine's, which a later run would take as made here
+        replies_from = [h for h in response.get("usage", {}).get("replies_from") or [] if isinstance(h, str)]
+        if replies_from:
+            ran_on["replies_from"] = replies_from
         usage = {**response.get("usage", {}), "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), "ran_on": ran_on}
         cost = float(usage.get("usd", 0.0))
         out_json = dumps({k: a.to_json() for k, a in outs.items()})
@@ -574,7 +586,8 @@ class Coordinator:
             now = self._tasks(run_id)[node.id]
             if now["state"] != "running" or now["attempt"] != t["attempt"]:
                 return   # canceled (and charged its reservation) while it finished: it stays canceled
-            db.execute("INSERT OR REPLACE INTO cache VALUES (?,?,?,?,?)", (t["cache_key"], node.manifest.ref, out_json, dumps(usage), time.time()))
+            if not replies_from:
+                db.execute("INSERT OR REPLACE INTO cache VALUES (?,?,?,?,?)", (t["cache_key"], node.manifest.ref, out_json, dumps(usage), time.time()))
             db.execute("""UPDATE tasks SET state='succeeded', outputs=?, usage=?, cost_usd=?, finished_at=?, lease_owner=NULL,
                           lease_expires=NULL, error_code=NULL, error=NULL WHERE run_id=? AND node_id=?""",
                        (out_json, dumps(usage), cost, time.time(), run_id, node.id))

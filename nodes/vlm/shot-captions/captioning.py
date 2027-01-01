@@ -119,7 +119,7 @@ def caption(client, model, effort, prompt, images, spend, schema=None, keeper=No
 
     sent = {"call": "caption", "model": model, "effort": effort, "prompt": prompt, "schema": schema or SCHEMA,
             "images": [hashlib.sha256(b).hexdigest() for b in images]}
-    if keeper is not None and (reply := keeper.kept(sent)) is not None:
+    if keeper is not None and (reply := keeper.kept(sent, sent["schema"]["required"])) is not None:
         return reply
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(b).decode()}}
                for b in images] + [{"type": "text", "text": prompt}]

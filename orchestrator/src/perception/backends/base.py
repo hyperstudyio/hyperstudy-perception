@@ -314,6 +314,12 @@ class Backend(ABC):
         store (a step placed on another machine keeps nothing: each of its attempts asks again)."""
         return None
 
+    def kept_from(self, root: Path, run: str, node: str) -> list[dict]:
+        """The replies the run's node paid for on other machines, brought back with the run (remote_run.keep_replies):
+        each machine's folder, apart from this store's own (keep_dir), so a reply used from one is known as that
+        machine's word. None for a node that does not run beside this store."""
+        return []
+
     def collect(self, attempt_dir: Path) -> dict | None:
         """The node's response, read only if it is a regular file: the node controls this directory, and a symlink
         here could point anywhere."""

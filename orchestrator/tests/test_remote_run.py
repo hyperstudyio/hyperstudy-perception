@@ -184,31 +184,73 @@ def test_a_run_coordinated_on_a_host_runs_there_detached_and_is_fetched_into_thi
 
 def test_the_replies_a_runs_steps_kept_there_come_back_with_it_even_when_it_failed(tmp_path, lab, capsys):
     """A step keeps each reply it paid for in its run's folder of the store it runs beside (its request's keep_dir). A
-    run that failed there is imported with them, so carried on here it pays for none again. Only a reply's own file is
-    brought: a name that is not one, a link, a folder of another run or of no node of this one stay there."""
+    run that failed there is imported with them, apart from this store's own (kept-from/HOST), and carried on here its
+    step asks for none again. Its result then says whose replies it holds, and is no cache entry of this machine's.
+    Only a reply's own file is brought: a name that is not one, a link, a folder of another run or of no node of this
+    one stay there."""
     rec = str(tmp_path / "rec")
-    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail="input", fail_until=9)])
+    graph = graph_file(tmp_path, [work("a", record_dir=rec),
+                                  work("b", "$nodes.a.out", record_dir=rec, ask="q", fail="input", fail_until=1)])
     code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
     run_id = of(out, "run.created")[0]["run"]
     assert of(out, "run.finished")[0]["status"] == "failed", out
     root = host_root(lab) / "coordinator"   # the store its coordinator keeps there
     [request] = [json.loads(p.read_text()) for p in lab.rglob("request.json") if p.parent.parent.name == "b"]
-    assert request["keep_dir"] == str(root / "kept" / run_id / "b"), sorted(str(p) for p in lab.rglob("request.json"))
-    good, other = "ab" * 32 + ".json", "cd" * 32 + ".json"
+    assert request["keep_dir"] == str(root / "kept" / run_id / "b") and request["kept_from"] == []
     folder = root / "kept" / run_id / "b"
-    folder.mkdir(parents=True)
-    (folder / good).write_text('{"reply":{"description":"x"}}')
+    [paid] = [p.name for p in folder.iterdir()]
+    assert json.loads((folder / paid).read_text()) == {"reply": {"value": 100}}
+    assert json.loads((Path(rec) / "b-1.asked").read_text()) is True
+    other = "cd" * 32 + ".json"
     (folder / "notes.json").write_text("{}")
-    (folder / other).symlink_to(folder / good)
+    (folder / other).symlink_to(folder / paid)
     for elsewhere in (root / "kept" / run_id / "nobody", root / "kept" / "another-run" / "b"):
         elsewhere.mkdir(parents=True)
-        (elsewhere / good).write_text('{"reply":1}')
+        (elsewhere / paid).write_text('{"reply":1}')
     code, out = perception(capsys, "remote", "fetch", "lab", run_id)
     assert not of(out, "error"), out
-    mine = tmp_path / "mac" / "kept"
-    assert sorted(p.relative_to(mine).as_posix() for p in mine.rglob("*") if not p.is_dir()) == [f"{run_id}/b/{good}"]
-    assert json.loads((mine / run_id / "b" / good).read_text()) == {"reply": {"description": "x"}}
-    assert Store(tmp_path / "mac").db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()["status"] == "failed"
+    mac = tmp_path / "mac"
+    assert not (mac / "kept").exists()
+    assert sorted(p.relative_to(mac / "kept-from").as_posix() for p in (mac / "kept-from").rglob("*") if not p.is_dir()) == \
+        [f"lab/{run_id}/b/{paid}"]
+    store = Store(mac)
+    assert store.db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()["status"] == "failed"
+
+    # carried on here: b alone runs (a's result came with the run), and uses the reply the host paid for
+    code, out = perception(capsys, "rerun", run_id, "--from", "b")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    assert json.loads((Path(rec) / "b-2.asked").read_text()) is False and len(executions(Path(rec), "a")) == 1
+    tasks = {t["node_id"]: t for t in Store(mac).db.execute("SELECT * FROM tasks WHERE run_id=?", (run_id,))}
+    assert json.loads(Path(json.loads(tasks["b"]["outputs"])["out"]["path"]).read_text()) == {"value": 102}
+    usage = json.loads(tasks["b"]["usage"])
+    assert usage["replies_from"] == ["lab"] and usage["ran_on"]["replies_from"] == ["lab"]
+    assert Store(mac).db.execute("SELECT 1 FROM cache WHERE key=?", (tasks["b"]["cache_key"],)).fetchone() is None
+    assert not list((mac / "kept" / run_id / "b").glob("*.json"))   # nothing of its own was paid for
+
+    # run again whatever is cached: whatever was kept too, so it asks (and keeps its own reply, for its own attempts)
+    code, out = perception(capsys, "rerun", run_id, "--from", "b", "--no-cache")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    assert json.loads((Path(rec) / "b-3.asked").read_text()) is True
+    assert not (mac / "kept-from" / "lab" / run_id / "b").exists() and len(list((mac / "kept" / run_id / "b").glob("*.json"))) == 1
+    task = Store(mac).db.execute("SELECT usage, cache_key FROM tasks WHERE run_id=? AND node_id='b'", (run_id,)).fetchone()
+    assert "replies_from" not in json.loads(task["usage"])
+    assert Store(mac).db.execute("SELECT 1 FROM cache WHERE key=?", (task["cache_key"],)).fetchone()   # this machine's own
+
+
+def test_a_kept_reply_that_came_back_as_a_link_is_left_and_the_rest_are_kept(tmp_path):
+    """Review of #66: looked at before anything is resolved, so a link (rsync makes none here) is skipped, at the file
+    or above it, and neither fails the import nor is read through."""
+    store, got = Store(tmp_path / "mac"), tmp_path / "got"
+    names = [c * 64 + ".json" for c in "abcd"]
+    (got / "kept" / "r" / "a").mkdir(parents=True)
+    (tmp_path / "outside.json").write_text('{"reply":"outside"}')
+    (got / "kept" / "r" / "a" / names[0]).write_text('{"reply":1}')
+    (got / "kept" / "r" / "a" / names[1]).symlink_to(tmp_path / "outside.json")
+    (got / "kept" / "r" / "a" / names[2]).symlink_to(got / "kept" / "r" / "a" / names[0])
+    (got / "kept" / "r" / "b").symlink_to(got / "kept" / "r" / "a")
+    rels = [f"kept/r/a/{n}" for n in names[:3]] + [f"kept/r/b/{names[0]}", f"kept/r/a/{names[3]}"]
+    assert remote_run.keep_replies(store, "lab", rels, got) == 1
+    assert [p.name for p in (tmp_path / "mac" / "kept-from").rglob("*.json")] == [names[0]]
 
 
 def test_a_kept_reply_the_host_names_anywhere_but_its_runs_folder_is_refused():
@@ -951,9 +993,14 @@ def test_a_host_used_once_is_swept_too(tmp_path, lab, capsys):
     time.sleep(2)
     assert store.db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone()   # within the grace after its end
     import perception.remote_coordinator as rc
+    # the replies its steps kept go with it (study data, as its work is), and those of a run no row names
+    for run in (run_id, "20200101-000000-abcdef"):
+        (host_root(lab) / "coordinator" / "kept" / run / "a").mkdir(parents=True)
+        (host_root(lab) / "coordinator" / "kept" / run / "a" / ("ab" * 32 + ".json")).write_text('{"reply":1}')
     store.db.execute("UPDATE runs SET finished_at = finished_at - ? WHERE id=?", (rc.PRUNE_GRACE_S + 60, run_id))
     assert wait_for(lambda: not store.db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone(), timeout=20)
     assert not (host_root(lab) / "coordinator" / "work" / run_id).exists()
+    assert not list((host_root(lab) / "coordinator" / "kept").iterdir())
 
 
 def test_a_run_whose_coordinator_died_goes_after_the_keep_days_too(tmp_path, lab, capsys):

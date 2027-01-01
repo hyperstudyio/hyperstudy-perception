@@ -110,6 +110,7 @@ class Node:
         self._outputs: dict[str, dict] = {}
         self._models: list[dict] = []
         self._usage: dict = {}
+        self._replies_from: list[str] = []   # the machines whose kept replies this attempt used (kept)
         self._gpu_limit: float | None = None
         self._t0 = time.time()
 
@@ -135,33 +136,45 @@ class Node:
 
     # --- replies kept between attempts -------------------------------------------------------------------------
 
-    def _kept_file(self, sent) -> Path | None:
-        """Where the reply to `sent` is kept: the request's keep_dir (the run's, for this node: every attempt of it has
-        the same one), under the hash of what was sent. None where the coordinator gave no folder."""
-        folder = self.request.get("keep_dir")
-        if not folder:
-            return None
-        key = hashlib.sha256(json.dumps(sent, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        return Path(folder) / f"{key}.json"
+    @staticmethod
+    def _kept_name(sent) -> str:
+        return hashlib.sha256(json.dumps(sent, sort_keys=True, separators=(",", ":")).encode()).hexdigest() + ".json"
 
-    def kept(self, sent):
-        """The reply kept for exactly `sent` (JSON: a paid call's whole request, its media as hashes), or None. A step
-        that pays for each of many calls asks this first, so an attempt after a failure pays only for the calls the
-        earlier ones did not finish."""
-        path = self._kept_file(sent)
-        if path is None or path.is_symlink() or not path.is_file():
+    @staticmethod
+    def _kept_reply(path: Path):
+        """The reply a kept file holds, or None: never read through a link, and not a reply if it does not parse."""
+        if path.is_symlink() or not path.is_file():
             return None
         try:
             return json.loads(path.read_text())["reply"]
         except (ValueError, KeyError, TypeError):
-            return None   # not a kept reply: asked again, and written over
+            return None
+
+    def kept(self, sent, holds=()):
+        """The reply kept for exactly `sent` (JSON: a paid call's whole request, its media as hashes), or None. A step
+        that pays for each of many calls asks this first, so an attempt after a failure pays only for the calls the
+        earlier ones did not finish. `holds`: keys a reply must have (its schema's required ones); one without them is
+        not a reply to this. Its own attempts' replies first (the request's keep_dir: every attempt of the run's node
+        has the same one); then those the run's step paid for on another machine, which came back with the run
+        (kept_from). A reply of that machine's is its word: the response names the machine (usage.replies_from), so
+        the coordinator records where the result came from and does not cache it as this machine's own."""
+        name = self._kept_name(sent)
+        places = [(None, self.request.get("keep_dir"))] + [(f.get("host"), f.get("dir")) for f in self.request.get("kept_from") or []]
+        for host, folder in places:
+            reply = self._kept_reply(Path(folder) / name) if folder else None
+            if reply is None or (holds and not (isinstance(reply, dict) and all(k in reply for k in holds))):
+                continue
+            if host and host not in self._replies_from:
+                self._replies_from.append(host)
+            return reply
+        return None
 
     def keep(self, sent, reply) -> None:
         """Keep `reply` (JSON) as the answer to `sent`, as soon as it is paid for. Written beside its place and moved
         there, so a reply is whole or absent (the calls of one step may be made on several threads)."""
-        path = self._kept_file(sent)
-        if path is None:
+        if not self.request.get("keep_dir"):
             return
+        path = Path(self.request["keep_dir"]) / self._kept_name(sent)
         path.parent.mkdir(parents=True, exist_ok=True)
         part = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}")
         part.write_text(json.dumps({"reply": reply}, separators=(",", ":")))
@@ -291,7 +304,8 @@ class Node:
         self._peak_gpu()
         response = {
             "protocol": PROTOCOL, "ok": error is None, "outputs": self._outputs if error is None else {},
-            "models": self._models, "usage": {"seconds": round(time.time() - self._t0, 3), **self._usage},
+            "models": self._models, "usage": {"seconds": round(time.time() - self._t0, 3), **self._usage,
+                                               **({"replies_from": sorted(self._replies_from)} if self._replies_from else {})},
             "host": {"platform": sys.platform, "machine": platform.machine(), "python": platform.python_version()},
             "error": error,
         }

@@ -10,6 +10,9 @@ config:
   fail_until: {type: integer, default: 0}
   record_dir: {type: string}
   batch_size: {type: integer, default: 4}
+  # a paid call stood in for: the reply to `ask` is kept (perception_node.keep) and adds 100; one already kept is used
+  # and not asked for (its record says which)
+  ask: {type: string, default: ""}
 runners:
   - {kind: self, entry: node.py}
 resources: {cpu_cores: 1, memory_gb: 0.1}

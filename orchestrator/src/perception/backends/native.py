@@ -76,6 +76,10 @@ class NativeBackend(Backend):
     def keep_dir(self, root: Path, run: str, node: str) -> Path | None:
         return root / "kept" / run / node
 
+    def kept_from(self, root: Path, run: str, node: str) -> list[dict]:
+        hosts = sorted(p for p in (root / "kept-from").glob("*") if p.is_dir() and not p.is_symlink())
+        return [{"host": h.name, "dir": str(h / run / node)} for h in hosts if (h / run / node).is_dir()]
+
     def stage_inputs(self, attempt_dir: Path, inputs: dict[str, Artifact]) -> dict[str, dict]:
         # same machine: the node reads published objects in place (they are read-only)
         return {name: {"type": a.type, "sha256": a.hash, "path": str(a.path)} for name, a in inputs.items()}

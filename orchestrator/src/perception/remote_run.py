@@ -693,18 +693,22 @@ def fetch(remote: Remote, run: str, output: Path) -> dict:
         return _fetch(remote, run, output)
 
 
-def keep_replies(store: Store, kept: list[str], got: Path) -> int:
-    """The replies the run's steps paid for on the host, into this store's own place for them (kept/RUN/NODE), so the
-    run carried on here (rerun) asks for none of them again. Each is a regular file of JSON no larger than a reply, at
-    a path `checked` passed; one this store already has is left as it is. Returns how many were added. What a reply
-    says is the host's word, as every result of the run is: it is read by the step that asked, as that step's."""
+def keep_replies(store: Store, host: str, kept: list[str], got: Path) -> int:
+    """The replies the run's steps paid for on the host, into this store's place for that host's (kept-from/HOST/RUN/
+    NODE), apart from the replies its own attempts keep (kept/): the run carried on here (rerun) asks for none of them
+    again, and a step that uses one says so, so its result is recorded as from the host and is not cached as this
+    machine's (scheduler, replies_from). Each is a regular file of JSON no larger than a reply, at a path `checked`
+    passed; one already here is left as it is. Returns how many were added."""
     added = 0
     for rel in kept:
-        to = store.root / rel
+        to = store.root / "kept-from" / host / Path(rel).relative_to("kept")
         if to.exists() or to.is_symlink():
             continue
-        src = _within(got, rel)
-        if src.is_symlink() or not src.is_file() or src.stat().st_size > KEPT_BYTES:
+        # never through a link, at the file or above it (looked at before anything is resolved: rsync made none here,
+        # and one found is left, as the rest of what came back is not its to decide)
+        src = got / rel
+        if any(p.is_symlink() for p in (src, *src.parents) if p.is_relative_to(got)) or not src.is_file() \
+                or src.stat().st_size > KEPT_BYTES:
             continue
         try:
             json.loads(src.read_text())
@@ -750,7 +754,8 @@ def _fetch(remote: Remote, run: str, output: Path) -> dict:
             for a in t["outputs"].values():
                 objects.setdefault(store.object_dir(a["shape"], a["hash"]).relative_to(store.root).as_posix(), set()).add(a["type"])
         wanted = ([o for o in objects if not (store.root / o).exists()] + list(dump["logs"].values())
-                  + [k for k in dump["kept"] if not (store.root / k).exists()])
+                  + [k for k in dump["kept"]
+                     if not (store.root / "kept-from" / remote.host.name / Path(k).relative_to("kept")).exists()])
         if dump["run"]["status"] == "succeeded" and (output / "manifest.json").exists() and not own_bundle(output, run):
             raise RemoteError(f"{output} already holds a bundle (of another run)")
         got.mkdir()
@@ -761,7 +766,7 @@ def _fetch(remote: Remote, run: str, output: Path) -> dict:
             for d in [got, *(p for p in got.rglob("*") if p.is_dir() and not p.is_symlink())]:
                 d.chmod(0o700)   # rsync keeps the host's read-only folders so: they are checked, moved and removed here
         imported = import_run(store, remote.host, run, graph, mine, dump, got, objects)
-        keep_replies(store, dump["kept"], got)
+        keep_replies(store, remote.host.name, dump["kept"], got)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     # the bundle, exported here from the run just imported (its objects checked against their hashes), never one the host
