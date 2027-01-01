@@ -1132,10 +1132,13 @@ def _pod_fetch(args, remote, run_id: str, secrets: dict) -> int:
     from . import pod_run, remote_run
     with remote_run.importing(run_id):
         if pod := _pod_ended(run_id):   # the run this command followed was canceled beside it
+            if not pod.get("fetched"):   # a cancel that could not reach the pod deletes it with the run unimported
+                raise remote_run.RemoteError(f"run {run_id}'s pod was deleted by another command before the run was imported: "
+                                             "its results went with it")
             if args.json:
                 emit("pod_deleted", run=run_id, pod=pod.get("id"), deleted=True, cost_usd=pod.get("cost_usd"), may_still_run=None)
             else:
-                print(f"run {run_id}: its pod was ended already" + (", and the run imported" if pod.get("fetched") else ""))
+                print(f"run {run_id}: its pod was ended already, and the run imported")
             return 0
         try:
             _pod_import(args, remote, run_id)
@@ -1218,7 +1221,7 @@ def _pod_cancel(args, remote, run_id: str, why: str | None = None) -> int:
                             "deleting it ended the run, and what the run spent there is not known here")
         finally:
             pod = _pod_delete(args, run_id, load_secrets())
-    _pod_charge(run_id, pod, imported)
+        _pod_charge(run_id, pod, imported)   # the record's last write, before a command that waited reads it
     if why:
         problems = [why, *problems] if problems else [f"{why}: it was canceled there, imported and its pod deleted"]
     if problems:

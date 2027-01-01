@@ -632,3 +632,16 @@ def test_one_command_at_a_time_imports_a_run(tmp_path, runpod):
                 pass
     finally:
         other.wait()
+
+
+def test_a_command_following_a_run_whose_pod_went_unimported_does_not_say_it_ended_well(tmp_path, runpod, capsys):
+    """A cancel that could not reach the pod deletes it with the run still there: the command following the run, which
+    waited, says the results are gone (review of #64), not that all is well."""
+    import argparse
+    from perception import cli
+    run = detached(tmp_path, capsys)
+    (tmp_path / "host" / "unreachable").touch()
+    code, out = perception(capsys, "remote", "cancel", "runpod", run)
+    assert code == 1 and record_of(run)["pod"]["deleted"] and not record_of(run)["pod"].get("fetched")
+    with pytest.raises(remote_run.RemoteError, match="before the run was imported"):
+        cli._pod_fetch(argparse.Namespace(json=True), None, run, {})
