@@ -1272,6 +1272,32 @@ def test_a_refused_import_leaves_this_store_as_it_was(tmp_path, lab, capsys):
     assert sorted(p for p in (tmp_path / "mac" / "objects").rglob("*")) == before
 
 
+def test_a_run_carried_on_here_is_left_as_it_is_by_a_later_fetch(tmp_path, lab, capsys):
+    """Review of #67: `continue` leaves the steps not yet started with the attempt an import gave them, so a second
+    fetch of the run as it ended on the host ended them again (and the run with them, its spend the host's)."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail="input", fail_until=1),
+                                  work("c", "$nodes.b.out", record_dir=rec)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert not of(out, "error"), out
+    store = Store(tmp_path / "mac")
+    coord = Coordinator(store, Registry.load(NODES), [SelfBackend()])
+    assert coord.carry_on(run) == ["b", "c"]
+    store.db.execute("UPDATE runs SET spent_usd=1.5 WHERE id=?", (run,))      # what it has spent here since
+    store.db.commit()
+    look = lambda: ({t["node_id"]: t["state"] for t in store.db.execute("SELECT node_id, state FROM tasks WHERE run_id=?", (run,))},
+                    tuple(store.db.execute("SELECT status, spent_usd FROM runs WHERE id=?", (run,)).fetchone()))
+    before = look()
+    assert before == ({"a": "succeeded", "b": "pending", "c": "pending"}, ("running", 1.5))
+    code, out = perception(capsys, "remote", "fetch", "lab", run)            # the app's listing, or the user, again
+    assert not of(out, "error"), out
+    assert look() == before
+    assert asyncio.run(coord.run(run)) == "succeeded"
+
+
 def test_a_run_is_fetched_again_to_its_default_folder(tmp_path, lab, capsys):
     """5: a second fetch to the default bundles/RUN always failed (the folder holds the first one's bundle), though the
     import is made to be repeated."""

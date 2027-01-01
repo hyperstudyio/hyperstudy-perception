@@ -255,6 +255,27 @@ def test_nothing_leaves_the_machine_on_a_run_without_allow_uploads(home, capsys,
     assert last["type"] == "run.finished" and last["status"] == "succeeded"
 
 
+def test_a_dry_run_of_continue_says_whether_the_steps_left_may_send_what_they_send(home, capsys, tmp_path):
+    """Review of #67: the dry run's `ok` left out the run's leave to send data, so it said a run would go on whose
+    step would be refused again; and it planned a run that had that leave as if it had none."""
+    from perception.store import Store
+    assert cli("run", str(uploading_graph(tmp_path)), "--allow-uploads") == 0
+    run = lines(capsys)[0]["run"]
+    db = Store(home / "home").db                      # as if its captions had failed, in a run never given that leave
+    db.execute("UPDATE runs SET status='failed', allow_uploads=0 WHERE id=?", (run,))
+    db.execute("UPDATE tasks SET state='failed' WHERE run_id=? AND node_id='captions'", (run,))
+    db.execute("DELETE FROM cache")                   # (nor is its result here: a step the cache answers sends nothing)
+    db.commit()
+    assert cli("continue", run, "--dry-run") == 1
+    [plan] = lines(capsys)
+    assert plan["ok"] is False and {n["id"] for n in plan["nodes"] if not n["done"]} == {"captions"}
+    assert cli("continue", run, "--dry-run", "--allow-uploads") == 0 and lines(capsys)[0]["ok"] is True
+    assert db.execute("SELECT allow_uploads FROM runs WHERE id=?", (run,)).fetchone()[0] == 0   # asking gave it nothing
+    db.execute("UPDATE runs SET allow_uploads=1 WHERE id=?", (run,))
+    db.commit()
+    assert cli("continue", run, "--dry-run") == 0 and lines(capsys)[0]["ok"] is True          # the run's own leave
+
+
 def test_a_setting_is_chosen_per_run_from_the_choices_the_plan_lists(home, capsys, tmp_path):
     g = uploading_graph(tmp_path)
     cli("plan", str(g))

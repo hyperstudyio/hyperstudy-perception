@@ -407,15 +407,19 @@ def cmd_continue(args):
             graph = coord.graph_of(args.run_id)
         except GraphError as e:
             return graph_error(args, e)
-        p = make_plan(coord, graph, allow_downloads=True, allow_uploads=args.allow_uploads)
+        # planned with the leave to send data the run has (or would be given by this command)
+        allowed = bool(coord.store.db.execute("SELECT allow_uploads FROM runs WHERE id=?", (args.run_id,)).fetchone()["allow_uploads"])
+        p = make_plan(coord, graph, allow_downloads=True, allow_uploads=allowed or args.allow_uploads)
         done = {t["node_id"] for t in coord.store.db.execute(
             "SELECT node_id FROM tasks WHERE run_id=? AND state IN ('succeeded','cached')", (args.run_id,))}
         status = coord.store.db.execute("SELECT status FROM runs WHERE id=?", (args.run_id,)).fetchone()["status"]
         doc = plan_json(p)
         for n in doc["nodes"]:
             n["done"] = n["id"] in done
-        # it would go on here: a run that stopped short, each step left with a place to run and the keys it needs
-        doc["ok"] = status in ("failed", "canceled") and all(n.where and not n.missing_secrets for n in p.nodes if n.id not in done)
+        # it would go on here: a run that stopped short, each step left with a place to run, the keys it needs, and
+        # leave to send what it sends (Plan.ok, of the steps left)
+        doc["ok"] = status in ("failed", "canceled") and all(
+            n.where and not n.missing_secrets and (p.allow_uploads or n.cached or not n.upload_to) for n in p.nodes if n.id not in done)
         if args.json:
             emit("plan", **doc, run=args.run_id, status=status)
         else:

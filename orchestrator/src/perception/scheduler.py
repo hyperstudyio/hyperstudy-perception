@@ -227,7 +227,9 @@ class Coordinator:
                           lease_expires=NULL, handle=NULL, not_before=NULL, started_at=NULL, finished_at=NULL,
                           error_code=NULL, error=NULL, cost_usd=0, usage=NULL, outputs=NULL, skip_cache=0
                           WHERE run_id=? AND state NOT IN ('succeeded','cached')""", (run_id,))
-        self.store.event(run_id, None, "run.continued", ", ".join(left))
+            # with it, in the one transaction: from here the run is this store's own, whatever a host it came from
+            # says of it (remote_run.import_run leaves a run with this event as it is)
+            self.store.event(run_id, None, "run.continued", ", ".join(left))
         return left
 
     def rerun(self, run_id: str, from_node: str, use_cache: bool = True):
