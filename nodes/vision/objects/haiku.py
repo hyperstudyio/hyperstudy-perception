@@ -244,13 +244,9 @@ class Haiku:
         # what the reply answers: everything sent but the ceiling (the same question under a higher one)
         sent = {"call": "haiku", "model": MODEL, "output_config": request["output_config"],
                 "content": hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()}
-        if self.keeper is not None and (reply := self.keeper.kept(sent, schema["required"])) is not None:
-            try:
-                if accept is not None:
-                    accept(reply)
-                return reply
-            except (ValueError, KeyError, TypeError):
-                pass   # not an answer to this: asked again, and the new reply replaces it
+        # (one its caller does not accept is not an answer to this: asked again, and the new reply replaces it)
+        if self.keeper is not None and (reply := self.keeper.kept(sent, schema["required"], accept)) is not None:
+            return reply
         try:
             if max_tokens >= self.STREAM_FROM:
                 with self.client.messages.stream(**request) as stream:

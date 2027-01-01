@@ -150,11 +150,11 @@ class Node:
         except (ValueError, KeyError, TypeError):
             return None
 
-    def kept(self, sent, holds=()):
+    def kept(self, sent, holds=(), accept=None):
         """The reply kept for exactly `sent` (JSON: a paid call's whole request, its media as hashes), or None. A step
         that pays for each of many calls asks this first, so an attempt after a failure pays only for the calls the
         earlier ones did not finish. `holds`: keys a reply must have (its schema's required ones); one without them is
-        not a reply to this. Its own attempts' replies first (the request's keep_dir: every attempt of the run's node
+        not a reply to this; nor is one `accept` raises ValueError, KeyError or TypeError for. Its own attempts' replies first (the request's keep_dir: every attempt of the run's node
         has the same one); then those the run's step paid for on another machine, which came back with the run
         (kept_from). A reply of that machine's is its word: the response names the machine (usage.replies_from), so
         the coordinator records where the result came from and does not cache it as this machine's own."""
@@ -164,6 +164,11 @@ class Node:
             reply = self._kept_reply(Path(folder) / name) if folder else None
             if reply is None or (holds and not (isinstance(reply, dict) and all(k in reply for k in holds))):
                 continue
+            if accept is not None:   # the caller's own check of a reply (it raises): one it refuses was not used, so
+                try:                 # the result is not its machine's word, and the next place is looked in
+                    accept(reply)
+                except (ValueError, KeyError, TypeError):
+                    continue
             if host:
                 self._replies_from.add(host)   # a set: a step's calls may be made on several threads
             return reply
