@@ -165,10 +165,14 @@ class Coordinator:
 
     # --- runs -----------------------------------------------------------------------------------------------
 
-    def create_run(self, graph: Graph, graph_doc: dict, allow_uploads: bool = False, run_id: str | None = None) -> str:
+    def create_run(self, graph: Graph, graph_doc: dict, allow_uploads: bool = False, run_id: str | None = None,
+                   given: dict | None = None) -> str:
         """A run of `graph`. `allow_uploads`: its nodes may send data off the machine (within the graph's
         policy.allow_upload); without it a node that would is failed before it starts, whenever it comes to run.
-        `run_id`: one chosen elsewhere (new_run_id), for a run another machine started here (remote_coordinator)."""
+        `run_id`: one chosen elsewhere (new_run_id), for a run another machine started here (remote_coordinator).
+        `given`: steps the run is given as done (a run carried on here, remote_coordinator.seeded): node ->
+        {outputs, usage, runner}. They are done from the moment the run exists, in the one transaction: a run whose
+        start stopped short and is resumed never has one of them to run."""
         run_id = run_id or new_run_id()
         inputs = {name: self._graph_input(graph, name).to_json() for name in graph.spec.inputs}
         with self.store.tx() as db:
@@ -177,7 +181,12 @@ class Coordinator:
                         dumps(inputs), "running", time.time(), graph.spec.policy.max_cost_usd, int(allow_uploads)))
             for node_id in graph.nodes:
                 db.execute("INSERT INTO tasks (run_id, node_id, state) VALUES (?,?,?)", (run_id, node_id, "pending"))
+            for node_id, seed in (given or {}).items():
+                db.execute("UPDATE tasks SET state='succeeded', outputs=?, usage=?, runner=?, finished_at=? WHERE run_id=? AND node_id=?",
+                           (dumps(seed["outputs"]), dumps(seed["usage"]), seed["runner"], time.time(), run_id, node_id))
         self.store.event(run_id, None, "run.created", f"{len(graph.nodes)} nodes")
+        for node_id in given or {}:
+            self.store.event(run_id, node_id, "task.given", "done in the run this one carries on")
         return run_id
 
     def allow_uploads(self, run_id: str):
@@ -193,6 +202,21 @@ class Coordinator:
         graph.source = Path(row["graph_path"]) if row["graph_path"] else None
         return graph
 
+    def not_held(self, db, run_id: str) -> None:
+        """LeaseHeld while a coordinator other than this one still holds a task of the run, or its loop is still
+        going: one that has not yet seen the run was canceled would go on beside whatever carries the run on."""
+        held = db.execute("SELECT node_id, lease_expires FROM tasks WHERE run_id=? AND lease_owner IS NOT NULL AND lease_owner!=? "
+                          "AND lease_expires > ? ORDER BY lease_expires DESC", (run_id, self.owner, time.time())).fetchall()
+        if held:
+            raise LeaseHeld(f"run {run_id} is still held by the process that was running it (its lease on "
+                            f"{held[0]['node_id']} runs {held[0]['lease_expires'] - time.time():.0f} s more): try again then")
+        # nor while its loop is still going with nothing of the run held at the moment (steps waiting to be tried
+        # again, or for GPU memory): a cancel does not wait for the loop to see it (review of #67)
+        loop = db.execute("SELECT coordinator, coordinator_expires FROM runs WHERE id=?", (run_id,)).fetchone()
+        if loop["coordinator"] not in (None, self.owner) and (loop["coordinator_expires"] or 0) > time.time():
+            raise LeaseHeld(f"run {run_id} is still held by the process that was running it (for "
+                            f"{loop['coordinator_expires'] - time.time():.0f} s more, unless it ends sooner): try again then")
+
     def carry_on(self, run_id: str) -> list[str]:
         """A run that failed or was canceled, set to go on from where it stopped: every step that did not finish is
         pending again (one that failed, one canceled, one that never started), and every step that finished keeps its
@@ -206,17 +230,13 @@ class Coordinator:
         # refused; and never while a coordinator still holds a task of the run (one that has not yet seen the run was
         # canceled would go on beside the one this starts: LeaseHeld, as a resume is refused)
         with self.store.tx() as db:
-            held = db.execute("SELECT node_id, lease_expires FROM tasks WHERE run_id=? AND lease_owner IS NOT NULL AND lease_owner!=? "
-                              "AND lease_expires > ? ORDER BY lease_expires DESC", (run_id, self.owner, time.time())).fetchall()
-            if held:
-                raise LeaseHeld(f"run {run_id} is still held by the process that was running it (its lease on "
-                                f"{held[0]['node_id']} runs {held[0]['lease_expires'] - time.time():.0f} s more): try again then")
-            # nor while its loop is still going with nothing of the run held at the moment (steps waiting to be tried
-            # again, or for GPU memory): a cancel does not wait for the loop to see it (review of #67)
-            loop = db.execute("SELECT coordinator, coordinator_expires FROM runs WHERE id=?", (run_id,)).fetchone()
-            if loop["coordinator"] not in (None, self.owner) and (loop["coordinator_expires"] or 0) > time.time():
-                raise LeaseHeld(f"run {run_id} is still held by the process that was running it (for "
-                                f"{loop['coordinator_expires'] - time.time():.0f} s more, unless it ends sooner): try again then")
+            self.not_held(db, run_id)
+            by = db.execute("SELECT continued_by FROM runs WHERE id=?", (run_id,)).fetchone()["continued_by"]
+            if by:   # carried on elsewhere already (`remote continue`): its steps left, and its cap, are that run's
+                from . import remote_run
+                if remote_run.stands(self.store, by):
+                    raise ValueError(remote_run.carried_on_already(run_id, by))
+                remote_run.release_lost(self.store, db, run_id, by)   # that run was lost: what it was given counts as spent
             # (continued_here: from here the run is this store's own, whatever a host it came from says of it:
             # remote_run.import_run leaves it as it is)
             if db.execute("UPDATE runs SET status='running', finished_at=NULL, continued_here=1 WHERE id=? AND status IN ('failed','canceled')",
@@ -240,6 +260,15 @@ class Coordinator:
         if from_node not in graph.nodes:
             raise KeyError(f"run {run_id} has no node {from_node}")
         reset = {from_node} | graph.descendants(from_node)
+        # carried on elsewhere (`remote continue`): its steps left, and what it had left of its cap, are that run's.
+        # Run again here they would spend it twice (review of #68; as `continue` is refused)
+        by = self.store.db.execute("SELECT continued_by FROM runs WHERE id=?", (run_id,)).fetchone()
+        if by and by["continued_by"]:
+            from . import remote_run
+            if remote_run.stands(self.store, by["continued_by"]):
+                raise ValueError(remote_run.carried_on_already(run_id, by["continued_by"]))
+            with self.store.tx() as db:
+                remote_run.release_lost(self.store, db, run_id, by["continued_by"])
         if not use_cache:
             # run whatever the cache holds: and whatever replies its earlier attempts (here, or on a host the run came
             # back from) kept, which would answer its calls as the cache would its whole (review of #66)

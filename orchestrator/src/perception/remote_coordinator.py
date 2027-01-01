@@ -291,6 +291,118 @@ def with_inputs(doc: dict, inputs: dict, run: str, make: bool = True) -> dict:
     return out
 
 
+KEPT_NAME = re.compile(r"^[0-9a-f]{64}\.json$")   # a kept reply's file (perception_node.keep)
+MACHINE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")  # a machine's name, as hosts.NAME
+PLACE = re.compile(r"^[a-z][a-z0-9-]*:[a-z]+$")     # as ir.NodeSpec.place
+
+
+def seeded(spec: dict, graph, store: Store) -> dict[str, dict]:
+    """The steps a run is given as done (a run carried on here from one the other machine has: remote_run.start):
+    node -> {outputs, usage, runner}. Each result a step still to run reads was sent as the inputs are
+    (objects/<hash>/data) and is filed in this store now, which computes its hash: one that is not what its hash
+    names is refused. The others are named only (the other machine has them; nothing here reads them). A step is
+    given as done only with every step it reads from: nothing here would make what it read."""
+    seeds = spec.get("seeds") or {}
+    if not isinstance(seeds, dict):
+        raise Refusal("the steps given as done are not a list of them")
+    out = {}
+    for node_id, node in graph.nodes.items():
+        given = seeds.get(node_id)
+        if given is None:
+            continue
+        outs = given.get("outputs") if isinstance(given, dict) else None
+        if not isinstance(outs, dict) or set(outs) != set(node.manifest.outputs):
+            raise Refusal(f"{node_id}: given as done without what {node.manifest.ref} makes")
+        if any(r.node is not None and r.node not in out for r in node.inputs.values()):
+            raise Refusal(f"{node_id}: given as done, but not the steps it reads")
+        made = {}
+        for name, a in outs.items():
+            want = node.manifest.outputs[name]
+            shape = artifacts.get(want).shape
+            file = a.get("filename") if isinstance(a, dict) else None
+            if not isinstance(a, dict) or a.get("type") != want or a.get("shape") != shape or shape not in ("file", "tree") \
+                    or not (isinstance(a.get("hash"), str) and SHA256.match(a["hash"])) \
+                    or (shape == "file" and not (isinstance(file, str) and FILE_NAME.match(file) and file not in (".", ".."))):
+                raise Refusal(f"{node_id}.{name}: not a {want} of the store's")
+            final = store.object_dir(shape, a["hash"])
+            path = final if shape == "tree" else final / file
+            sent = root() / "objects" / a["hash"]
+            if not final.exists() and (sent / ".complete").exists():
+                # from a copy of its own: what was sent is read-only, folders too (remote_run.send_input), and the store
+                # moves what it publishes into place, which a folder that cannot be written to is not
+                stage = store.root / "tmp" / f"{os.getpid()}-seed-{node_id}-{name}"
+                shutil.rmtree(stage, ignore_errors=True)
+                stage.mkdir(parents=True)
+                try:
+                    if shape == "tree":
+                        shutil.copytree(sent / "data", stage / "data")
+                        for d in [stage / "data", *(p for p in (stage / "data").rglob("*") if p.is_dir() and not p.is_symlink())]:
+                            d.chmod(0o700)
+                        got = store.publish(stage / "data", want)
+                    else:   # under the name it had there: a step may read its input by its name
+                        shutil.copyfile(sent / "data", stage / file)
+                        got = store.publish(stage / file, want)
+                finally:
+                    for d in [stage, *(p for p in stage.rglob("*") if p.is_dir() and not p.is_symlink())]:
+                        d.chmod(0o700)
+                    shutil.rmtree(stage, ignore_errors=True)
+                if got.hash != a["hash"]:
+                    raise Refusal(f"{node_id}.{name} arrived as {got.hash[:12]}, not {a['hash'][:12]}")
+                if problems := artifacts.get(want).validate(got.path):
+                    raise Refusal(f"{node_id}.{name} is not a {want}: {'; '.join(problems[:3])}")
+            if shape == "file" and final.exists():
+                path = next(final.iterdir())   # the object as this store has it (the same bytes, maybe another name)
+            made[name] = {"hash": a["hash"], "shape": shape, "type": want, "path": str(path)}
+        usage = given.get("usage")
+        runner = given.get("runner")
+        out[node_id] = {"outputs": made, "usage": usage if isinstance(usage, dict) else {},
+                        "runner": runner if isinstance(runner, str) and PLACE.match(runner) else None}
+    if set(seeds) - set(out):
+        raise Refusal(f"given as done: {', '.join(sorted(set(seeds) - set(out)))}, not steps of the run")
+    # every result a step still to run reads is here
+    for node_id, node in graph.nodes.items():
+        for name, r in node.inputs.items():
+            if node_id not in out and r.node in out and not Path(out[r.node]["outputs"][r.name]["path"]).exists():
+                raise Refusal(f"{node_id} reads {r.node}.{r.name}, which was given as done but not sent here")
+    return out
+
+
+def given_replies(spec: dict, graph, seeds: dict, store: Store, run: str):
+    """The replies kept for the steps still to run (perception_node.keep), filed where those steps look: the other
+    machine's own under kept/, and those it had from other machines under kept-from/MACHINE/, so a step that uses one
+    still says whose it is (and its result is no cache entry of this machine's)."""
+    def files(replies, folder: Path):
+        if not isinstance(replies, dict):
+            raise Refusal("the kept replies are not a list of them")
+        count = 0
+        for node_id, named in replies.items():
+            if node_id not in graph.nodes or node_id in seeds or not isinstance(named, dict):
+                raise Refusal(f"kept replies for {node_id!r}, not a step this run has to run")
+            for name, text in named.items():
+                if not (isinstance(name, str) and KEPT_NAME.match(name)) or not isinstance(text, str) or len(text) > 4 << 20:
+                    raise Refusal(f"{node_id}: a kept reply that is not one")
+                try:
+                    json.loads(text)
+                except ValueError:
+                    raise Refusal(f"{node_id}: a kept reply that is not JSON")
+                to = folder / run / node_id / name
+                to.parent.mkdir(parents=True, exist_ok=True)
+                part = to.with_name(f".{name}.{os.getpid()}")
+                part.write_text(text)
+                os.replace(part, to)
+                count += 1
+        return count
+
+    files(spec.get("kept") or {}, store.root / "kept")
+    others = spec.get("kept_from") or {}
+    if not isinstance(others, dict):
+        raise Refusal("the kept replies are not a list of them")
+    for machine, replies in others.items():
+        if not (isinstance(machine, str) and MACHINE.match(machine)):
+            raise Refusal(f"kept replies from {machine!r}, not a machine's name")
+        files(replies, store.root / "kept-from" / machine)
+
+
 def declared(graph) -> set[str]:
     """The keys the run's steps declare: at run time, or for their prepare alone (download_secrets)."""
     return {s for n in graph.nodes.values() for s in (*n.manifest.secrets, *n.manifest.download_secrets)}
@@ -546,8 +658,14 @@ def cmd_check(args) -> int:
     p = make_plan(Coordinator(store, reg, backends(), keys), graph, allow_downloads=bool(spec.get("allow_downloads")),
                   allow_uploads=bool(spec.get("allow_uploads")), have_inputs=False)
     nothing_cached = store.db.execute("SELECT 1 FROM cache LIMIT 1").fetchone() is None
-    bad = [n for n in p.nodes if not n.where or (set(n.missing_secrets) & set(n.secrets))
-           or (nothing_cached and (n.missing_secrets or (n.downloads and not p.allow_downloads)))]
+    # the steps the run will be given as done (a run carried on here) do not run: nothing of their plan is a reason
+    # (as a start leaves them out; the start itself checks what it is given for each)
+    done = spec.get("done") or []
+    if not isinstance(done, list) or not all(isinstance(n, str) and n in graph.nodes for n in done):
+        raise Refusal("the steps given as done are not steps of this graph")
+    bad = [n for n in p.nodes if n.id not in done and (
+           not n.where or (set(n.missing_secrets) & set(n.secrets))
+           or (nothing_cached and (n.missing_secrets or (n.downloads and not p.allow_downloads))))]
     if bad:
         print(json.dumps({"ok": False, "plan": plan_json(p), "problems": plan_problems(p, bad)}), flush=True)
         return 1
@@ -597,13 +715,19 @@ def _start(spec: dict, keys: dict, run: str, nodes: list[str], folder: Path) -> 
         from .cli import plan_json
         from .plan import plan as make_plan
         coord = Coordinator(store, reg, backends(), keys)
+        seeds = seeded(spec, graph, store)   # a run carried on here: the steps it is given as done
         p = make_plan(coord, graph, allow_downloads=bool(spec.get("allow_downloads")),
                       allow_uploads=bool(spec.get("allow_uploads")))
-        if not p.ok:   # it would not run here: the host's own plan says why, and nothing is created
-            print(json.dumps({"ok": False, "plan": plan_json(p),
-                              "problems": plan_problems(p)}), flush=True)
+        # it would not run here: the host's own plan says why, and nothing is created (a step given as done does not
+        # run, so nothing of its plan matters)
+        if problems := plan_problems(p, [n for n in p.nodes if n.id not in seeds]):
+            print(json.dumps({"ok": False, "plan": plan_json(p), "problems": problems}), flush=True)
             return 1, False
-        coord.create_run(graph, doc, allow_uploads=bool(spec.get("allow_uploads")), run_id=run)
+        # everything the run is given is checked and filed before the run exists, and the run exists with its given
+        # steps done (review of #68): a start that stops short leaves no run, or a whole one, for the same start asked
+        # again (--run-id) to make or resume. Replies filed for a run that was never made go with the next prune
+        given_replies(spec, graph, seeds, store, run)
+        coord.create_run(graph, doc, allow_uploads=bool(spec.get("allow_uploads")), run_id=run, given=seeds)
     from .hosts import KEEP_DAYS
     keep_s, min_free = spec.get("keep_s", KEEP_DAYS * 86400), spec.get("min_free_gb")
     retention = ["--keep-s", str(float(keep_s))] + (["--min-free-gb", str(float(min_free))] if min_free is not None else []) \

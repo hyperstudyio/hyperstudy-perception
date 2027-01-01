@@ -82,6 +82,12 @@ MIGRATIONS = [
     ALTER TABLE runs ADD COLUMN coordinator_expires REAL;
     ALTER TABLE runs ADD COLUMN continued_here INTEGER NOT NULL DEFAULT 0;
     """,
+    # 6: the run that carries this one on elsewhere (`remote continue`): a run is carried on once. Its steps left are
+    # that run's from then, and what it had left of its cap is that run's cap: carried on again (here, or as another
+    # run) the same money would be there to spend twice, and the same replies paid for twice
+    """
+    ALTER TABLE runs ADD COLUMN continued_by TEXT;
+    """,
 ]
 
 

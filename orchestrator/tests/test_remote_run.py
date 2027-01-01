@@ -257,6 +257,361 @@ def test_a_kept_reply_that_came_back_as_a_link_is_left_and_the_rest_are_kept(tmp
     assert [p.name for p in (tmp_path / "mac" / "kept-from").rglob("*.json")] == [names[0]]
 
 
+def test_a_run_that_failed_there_is_carried_on_there_in_a_new_run_given_its_finished_steps(tmp_path, lab, capsys):
+    """`remote continue HOST RUN`: a new run there of the graph RUN had, given RUN's finished steps as done. Only the
+    results a step still to run reads are sent; the replies kept for those steps go too, so nothing is paid for again.
+    Imported, the finished steps are this machine's own record of them, never the host's account."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("side", record_dir=rec, add=7),
+                                  work("b", "$nodes.a.out", record_dir=rec, ask="q", fail_unless=str(tmp_path / "mended")),
+                                  work("c", "$nodes.b.out", record_dir=rec)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    first = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    code, out = perception(capsys, "remote", "fetch", "lab", first)
+    assert not of(out, "error"), out
+    mac = tmp_path / "mac"
+    was = {t["node_id"]: dict(t) for t in Store(mac).db.execute("SELECT * FROM tasks WHERE run_id=?", (first,))}
+    assert {n: t["state"] for n, t in was.items()} == {"a": "succeeded", "side": "succeeded", "b": "failed", "c": "canceled"}
+
+    (tmp_path / "mended").write_text("")   # what failed it is put right
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads", "--dry-run")
+    [plan] = of(out, "remote_plan")
+    assert code == 0 and plan["continues"] == first and {n["id"] for n in plan["nodes"] if n.get("done")} == {"a", "side"}
+    assert not list((host_root(lab) / "coordinator" / "remote").glob(f"{plan['run']}*"))   # nothing sent
+
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    run = of(out, "run.created")[0]["run"]
+    assert run != first
+    # the finished steps did not run again, and b asked for nothing: the reply its first run kept there was given it
+    assert len(executions(Path(rec), "a")) == 1 and len(executions(Path(rec), "side")) == 1
+    assert json.loads((Path(rec) / "b-1.asked").read_text()) is False
+    there = Store(host_root(lab) / "coordinator")
+    rows = {t["node_id"]: dict(t) for t in there.db.execute("SELECT * FROM tasks WHERE run_id=?", (run,))}
+    assert {n: t["state"] for n, t in rows.items()} == dict.fromkeys(["a", "side", "b", "c"], "succeeded")
+    assert rows["a"]["attempt"] == 0 and rows["b"]["attempt"] == 1
+    # only what a step still to run reads was sent: a's result, not side's
+    sent = (lab / "argv.log").read_text()
+    a_hash, side_hash = (json.loads(was[n]["outputs"])["out"]["hash"] for n in ("a", "side"))
+    assert f"{run}-remote-a-out" in sent and f"{run}-remote-side-out" not in sent
+    # the reply came back with the first run, so it is the host's word there too: b's result says so, cached nowhere
+    assert json.loads(rows["b"]["usage"])["replies_from"] == ["lab"]
+    assert there.db.execute("SELECT 1 FROM cache WHERE key=?", (rows["b"]["cache_key"],)).fetchone() is None
+
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert code == 0 and not of(out, "error"), out
+    got = {t["node_id"]: dict(t) for t in Store(mac).db.execute("SELECT * FROM tasks WHERE run_id=?", (run,))}
+    assert {n: t["state"] for n, t in got.items()} == dict.fromkeys(["a", "side", "b", "c"], "succeeded")
+    for n in ("a", "side"):   # as the first run had them: where and when they ran, their key, and no charge here
+        assert {k: got[n][k] for k in ("runner", "usage", "outputs", "cache_key", "started_at", "finished_at")} == \
+               {k: was[n][k] for k in ("runner", "usage", "outputs", "cache_key", "started_at", "finished_at")}
+        assert got[n]["cost_usd"] == 0
+    assert json.loads(Path(json.loads(got["c"]["outputs"])["out"]["path"]).read_text()) == {"value": 103}
+    assert Store(mac).db.execute("SELECT 1 FROM cache WHERE key=?", (got["b"]["cache_key"],)).fetchone() is None
+    assert Store(mac).db.execute("SELECT 1 FROM cache WHERE key=?", (got["c"]["cache_key"],)).fetchone()
+    assert Store(mac).db.execute("SELECT status FROM runs WHERE id=?", (first,)).fetchone()[0] == "failed"   # as it was
+
+    # a host that accounts for a step it was given as another result is refused
+    there.db.execute("UPDATE tasks SET outputs=? WHERE run_id=? AND node_id='a'", (rows["side"]["outputs"], run))
+    there.db.commit()
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert code == 1 and "given as done" in of(out, "error")[0]["problems"][0]
+    # and a run that finished has nothing to continue
+    code, out = perception(capsys, "remote", "continue", "lab", run, "--allow-uploads")
+    assert code == 1 and "nothing to continue" in of(out, "error")[0]["problems"][0]
+
+
+def test_a_host_refuses_steps_given_as_done_that_are_not_the_runs(tmp_path, monkeypatch):
+    """The coordinator there checks what a run carried on is given: a step of the graph with what its node makes, every
+    step it reads given too, every result a step still to run reads sent, and kept replies only for steps it will run."""
+    from perception import remote_coordinator as rc
+    monkeypatch.setenv("PERCEPTION_HOME", str(tmp_path / "hp" / "coordinator"))
+    store = Store(tmp_path / "hp" / "coordinator")
+    (tmp_path / "seed.json").write_text("{}")
+    doc = {"schema_version": 1, "pipeline": "t", "inputs": {"seed": {"type": "json.v1", "uri": str(tmp_path / "seed.json")}},
+           "nodes": [work("a"), work("b", "$nodes.a.out"), work("c", "$nodes.b.out")]}
+    graph = compile_graph(doc, Registry.load(NODES))
+    out = {"out": {"hash": "ab" * 32, "shape": "file", "type": "json.v1", "filename": "out.json"}}
+    for seeds, why in (({"zz": {"outputs": out}}, "not steps of the run"),
+                       ({"b": {"outputs": out}}, "not the steps it reads"),
+                       ({"a": {"outputs": {}}}, "without what"),
+                       ({"a": {"outputs": {"out": {**out["out"], "filename": "../x"}}}}, "not a json.v1"),
+                       ({"a": {"outputs": {"out": {**out["out"], "type": "assets.v1"}}}}, "not a json.v1"),
+                       ({"a": {"outputs": out}}, "not sent here")):
+        with pytest.raises(rc.Refusal, match=why):
+            rc.seeded({"seeds": seeds}, graph, store)
+    assert rc.seeded({}, graph, store) == {}
+    hex64 = "cd" * 32 + ".json"
+    for spec, why in (({"kept": {"a": {hex64: "{}"}}}, "not a step this run has to run"),        # given as done
+                      ({"kept": {"b": {"notes.json": "{}"}}}, "not one"),
+                      ({"kept": {"b": {hex64: "{not json"}}}, "not JSON"),
+                      ({"kept_from": {"../x": {"b": {hex64: "{}"}}}}, "not a machine's name")):
+        with pytest.raises(rc.Refusal, match=why):
+            rc.given_replies(spec, graph, {"a": {}}, store, "r")
+    rc.given_replies({"kept": {"b": {hex64: '{"reply":1}'}}, "kept_from": {"lab": {"c": {hex64: '{"reply":2}'}}}}, graph, {"a": {}}, store, "r")
+    assert sorted(p.relative_to(store.root).as_posix() for p in store.root.rglob(hex64)) == \
+        [f"kept-from/lab/r/c/{hex64}", f"kept/r/b/{hex64}"]
+
+
+def test_a_run_given_steps_as_done_exists_with_them_done_or_not_at_all(tmp_path):
+    """Review of #68: the host made the run, every step pending, and marked the given steps done afterwards: a start
+    that stopped in between left a run that, resumed, ran them again (without their keys) and could never be imported.
+    The run is made with its given steps done, in the one transaction."""
+    reg = Registry.load(NODES)
+    coord = Coordinator(Store(tmp_path / "store"), reg, [SelfBackend()])
+    doc = json.loads(graph_file(tmp_path, [work("a"), work("b", "$nodes.a.out")]).read_text())
+    graph = compile_graph(doc, reg)
+    out = {"out": {"hash": "ab" * 32, "shape": "file", "type": "json.v1", "filename": "out.json"}}
+    with pytest.raises(TypeError):   # a given step that cannot be recorded: no run is left behind, half made
+        coord.create_run(graph, doc, run_id="20270101-000000-aaaaaa", given={"a": {"outputs": object(), "usage": {}, "runner": "x"}})
+    assert coord.store.db.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
+    assert coord.store.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+    run = coord.create_run(graph, doc, run_id="20270101-000000-aaaaaa", given={"a": {"outputs": out, "usage": {}, "runner": "lab:cuda"}})
+    tasks = {t["node_id"]: t for t in coord.store.db.execute("SELECT * FROM tasks WHERE run_id=?", (run,))}
+    assert (tasks["a"]["state"], json.loads(tasks["a"]["outputs"]), tasks["b"]["state"]) == ("succeeded", out, "pending")
+    assert [(e["node_id"], e["kind"]) for e in coord.store.events(run)] == [(None, "run.created"), ("a", "task.given")]
+
+
+def test_a_result_file_with_a_name_no_step_gives_is_not_imported_and_no_name_is_run_as_a_command(tmp_path, lab, capsys, monkeypatch):
+    """Security review of `remote continue`: a result's file name is the host's word, and went into the command that
+    checks an object sent on to another host. A name that is not one a step gives its output is refused at import; and
+    the command quotes whatever name it is given."""
+    graph = graph_file(tmp_path, [work("a", record_dir=str(tmp_path / "rec"))])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    there = Store(host_root(lab) / "coordinator")
+    a = json.loads(there.db.execute("SELECT outputs FROM tasks WHERE run_id=?", (run,)).fetchone()[0])["out"]
+    obj = Path(a["path"])
+    obj.parent.chmod(0o700)
+    obj.rename(obj.parent / "$(touch pwned).json")
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert code == 1 and "not one a step gives" in of(out, "error")[0]["problems"][0]
+    # and the check there of a file sent: its name is an argument, never part of the script
+    scripts = []
+    remote = remote_run.Remote(Hosts(tmp_path / "mac").load()["lab"])
+    real = remote.sh
+    monkeypatch.setattr(remote, "sh", lambda script, *a, **k: (scripts.append(script), real(script, *a, **k))[1])
+    odd = tmp_path / '$(touch pwned) "x".json'
+    odd.write_text("{}")
+    with pytest.raises(remote_run.RemoteError):   # sent under another hash than its own: the check there refuses it
+        remote.send_input(odd, "ab" * 32, run, "odd")
+    assert not list(tmp_path.rglob("pwned")) and not list(lab.rglob("pwned"))
+    assert any("'$(touch pwned) \"x\".json'" in s for s in scripts)
+
+
+def test_a_folder_a_finished_step_made_is_sent_to_the_run_that_carries_it_on(tmp_path, lab, capsys):
+    """A result that is a folder (frames, crops) goes as one, and is filed there under the hash the store there computes
+    for it: the step that reads it finds every file."""
+    graph = graph_file(tmp_path, [{"id": "t", "uses": "test.tree@1.0.0", "inputs": {"a": "$inputs.seed"}},
+                                  {"id": "r", "uses": "test.reads-tree@1.0.0", "inputs": {"assets": "$nodes.t.assets"},
+                                   "config": {"fail_unless": str(tmp_path / "mended")}}])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    run = of(out, "run.created")[0]["run"]
+    there = Store(host_root(lab) / "coordinator")
+    rows = {t["node_id"]: dict(t) for t in there.db.execute("SELECT * FROM tasks WHERE run_id=?", (run,))}
+    assert rows["t"]["attempt"] == 0 and rows["r"]["attempt"] == 1
+    assert json.loads(Path(json.loads(rows["r"]["outputs"])["out"]["path"]).read_text()) == {"value": 1}
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert code == 0 and not of(out, "error"), out
+
+
+def test_a_run_that_failed_here_is_carried_on_there(tmp_path, lab, capsys):
+    """Mix and match: the finished steps of a run of this machine's own are given to a run on a host, and the reply
+    this machine paid for goes with them as its own."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec),
+                                  work("b", "$nodes.a.out", record_dir=rec, ask="q", fail_unless=str(tmp_path / "mended")),
+                                  work("c", "$nodes.b.out", record_dir=rec)])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    run = of(out, "run.created")[0]["run"]
+    assert len(executions(Path(rec), "a")) == 1 and json.loads((Path(rec) / "b-1.asked").read_text()) is False
+    there = Store(host_root(lab) / "coordinator")
+    b = dict(there.db.execute("SELECT * FROM tasks WHERE run_id=? AND node_id='b'", (run,)).fetchone())
+    assert "replies_from" not in json.loads(b["usage"])   # this machine's own reply: the run's own there
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert code == 0 and not of(out, "error"), out
+    mac = tmp_path / "mac"
+    got = {t["node_id"]: dict(t) for t in Store(mac).db.execute("SELECT * FROM tasks WHERE run_id=?", (run,))}
+    assert {n: t["state"] for n, t in got.items()} == dict.fromkeys("abc", "succeeded")
+    assert got["a"]["runner"].split(":")[0] in ("native", "self")   # it ran here, and the run says so
+    assert json.loads(Path(json.loads(got["c"]["outputs"])["out"]["path"]).read_text()) == {"value": 103}
+
+
+def test_a_run_with_no_step_finished_is_carried_on_there_with_the_replies_it_paid_for(tmp_path, lab, capsys):
+    """Review of #68: the replies went only with a run that had a finished step to give, so a run whose first paid
+    step stopped partway (the case this is for) paid for every call again on the host."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("b", record_dir=rec, ask="q", fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed" and json.loads((Path(rec) / "b-1.asked").read_text()) is True
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    assert json.loads((Path(rec) / "b-1.asked").read_text()) is False      # not asked again there
+
+
+def test_a_finished_step_that_needs_a_key_does_not_stop_the_run_from_going_there(tmp_path, lab, capsys, monkeypatch):
+    """Review of #68: the host's check before anything is sent planned every step, and refused the run for the key of
+    a step that had finished (its key, rightly, is not sent): the case this is for, a paid step done and a later one
+    failed."""
+    rec = str(tmp_path / "rec")
+    monkeypatch.setenv("TEST_API_KEY", KEY)
+    graph = graph_file(tmp_path, [keyed("k", "$inputs.seed", rec), work("b", "$nodes.k.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    assert all(s["keys"] == {} for s in starts(tmp_path))       # the finished step's key went nowhere
+    assert [e["node"] for e in out if e["type"] == "event" and e["kind"] == "task.started"] == ["b"]
+
+
+def test_a_run_is_carried_on_once(tmp_path, lab, capsys):
+    """Review of #68: nothing said a run had been carried on, so it could be again (there as another run, or here),
+    each time with what it had left of its cap to spend and its replies to pay for."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")    # fails there too
+    run = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    ran, sent = len(executions(Path(rec), "b")), len(starts(tmp_path))
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 1 and f"was carried on as run {run} on lab" in str(of(out, "error")[0]["problems"]), out
+    code, out = perception(capsys, "continue", first)
+    assert code == 1 and f"was carried on as run {run}" in str(of(out, "error")[0]["problems"]), out
+    code, out = perception(capsys, "rerun", first, "--from", "b")       # nor run again here from a step of it
+    assert code == 1 and f"was carried on as run {run}" in str(of(out, "error")[0]["problems"]), out
+    code, out = perception(capsys, "continue", first, "--dry-run")
+    [plan] = of(out, "plan")
+    assert code == 1 and plan["ok"] is False and plan["continued_by"] == run
+    assert (len(executions(Path(rec), "b")), len(starts(tmp_path))) == (ran, sent)
+    # lost (its pod deleted with it never fetched, or its host says it has no such run): the first is as it was
+    mac = Store(tmp_path / "mac")
+    path = remote_run.record(run)
+    had = json.loads(path.read_text())
+    assert remote_run.stands(mac, run)
+    for lost in ({"pod": {"deleted": True}}, {"lost": True}):
+        path.write_text(json.dumps({**had, **lost}))
+        assert not remote_run.stands(mac, run)
+        code, out = perception(capsys, "continue", first, "--dry-run")
+        assert "continued_by" not in of(out, "plan")[0]
+    # and what the lost run was given counts as spent: what it spent there is not known here
+    spent = lambda: mac.db.execute("SELECT spent_usd, continued_by FROM runs WHERE id=?", (first,)).fetchone()[:]
+    before = spent()
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads", "--dry-run")
+    assert spent() == before                                   # a dry run charges nothing
+    path.write_text(json.dumps({**had, "lost": True, "graph_doc": {**had["graph_doc"], "policy": {**had["graph_doc"]["policy"], "max_cost_usd": 2.5}},
+                                "pod": {"deleted": True, "cost_usd": 0.25}}))
+    with mac.tx() as db:
+        remote_run.release_lost(mac, db, first, run)
+    assert spent() == (pytest.approx(before[0] + 2.75), None)
+    assert [e["message"] for e in mac.events(first) if e["kind"] == "run.charged"] == [f"run {run}, which carried this one on, was lost: the $2.75 it was given counts as spent"]
+    with mac.tx() as db:
+        remote_run.release_lost(mac, db, first, run)           # once
+        db.execute("UPDATE runs SET spent_usd=?, continued_by=? WHERE id=?", (before[0], run, first))
+    assert spent() == before
+    path.write_text(json.dumps(had))
+    # the run that carried it on is the one to continue: fetched, and finished here
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert remote_run.stands(mac, run)
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "continue", run)
+    assert code == 0 and of(out, "run.finished")[-1]["status"] == "succeeded", out
+    assert len(executions(Path(rec), "a")) == 1
+
+
+def test_a_run_being_carried_on_elsewhere_is_not_carried_on_here_meanwhile(tmp_path, lab, capsys, monkeypatch):
+    """Review of #68: the steps and the cap the new run is given are worked out at the start of `remote continue`,
+    and that the run is carried on was recorded only once its start was sent (after the video, and a pod). A
+    `continue` here in between ran the steps, and the host ran them again under a cap from before that spend."""
+    import subprocess
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    (tmp_path / "mended").write_text("")
+    real, seen = remote_run.Remote.send_input, {}
+
+    def send_input(self, *args, **kw):
+        if "here" not in seen:   # while the new run's inputs are on their way: a continue here, in another process
+            asked = subprocess.Popen([sys.executable, "-m", "perception.cli", "--json", "--nodes", str(NODES), "continue", first],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                asked.wait(timeout=3)
+                seen["early"] = asked.stdout.read()
+            except subprocess.TimeoutExpired:
+                pass                # it waits for the start
+            seen["here"] = asked
+        return real(self, *args, **kw)
+    monkeypatch.setattr(remote_run.Remote, "send_input", send_input)
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    run = of(out, "run.created")[0]["run"]
+    said, _ = seen["here"].communicate(timeout=60)
+    assert "early" not in seen and seen["here"].returncode == 1 and f"was carried on as run {run}" in said, (seen, said)
+    assert len(executions(Path(rec), "b")) == 2      # once where it failed, once on the host: never here again
+
+
+def test_a_run_the_host_refuses_to_start_leaves_the_run_it_was_to_carry_on_as_it_was(tmp_path, lab, capsys, monkeypatch):
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    real = remote_run.Remote.call
+
+    def call(self, action, *args, **kw):
+        if action == "start":
+            e = remote_run.RemoteError("the host will not start it")
+            e.answer = {"ok": False}
+            raise e
+        return real(self, action, *args, **kw)
+    monkeypatch.setattr(remote_run.Remote, "call", call)
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 1 and "will not start it" in str(of(out, "error")[0]["problems"]), out
+    mac = Store(tmp_path / "mac")
+    assert mac.db.execute("SELECT continued_by FROM runs WHERE id=?", (first,)).fetchone()[0] is None
+    monkeypatch.setattr(remote_run.Remote, "call", real)
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+
+
+def test_a_run_whose_step_is_still_held_here_is_not_carried_on_elsewhere(tmp_path, lab, capsys):
+    """Review of #68: a canceled run's loop may still hold a step (it has not seen the cancel yet). `continue` here
+    is refused then; `remote continue` was not, and the step ran here and there."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    mac = Store(tmp_path / "mac")
+    mac.db.execute("UPDATE tasks SET lease_owner='another', lease_expires=? WHERE run_id=? AND node_id='b'", (time.time() + 60, first))
+    mac.db.commit()
+    sent = len(starts(tmp_path)) if (tmp_path.parent / f"{tmp_path.name}-record" / "start.stdin").exists() else 0
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 1 and "still held by the process that was running it" in str(of(out, "error")[0]["problems"]), out
+    assert not (tmp_path.parent / f"{tmp_path.name}-record" / "start.stdin").exists() or len(starts(tmp_path)) == sent
+    mac.db.execute("UPDATE tasks SET lease_owner=NULL, lease_expires=NULL WHERE run_id=?", (first,))
+    mac.db.execute("UPDATE runs SET coordinator='another', coordinator_expires=? WHERE id=?", (time.time() + 60, first))
+    mac.db.commit()
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 1 and "still held by the process that was running it" in str(of(out, "error")[0]["problems"]), out
+
+
 def test_a_kept_reply_the_host_names_anywhere_but_its_runs_folder_is_refused():
 
     hex64 = "ab" * 32

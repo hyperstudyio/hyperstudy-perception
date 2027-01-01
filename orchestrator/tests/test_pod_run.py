@@ -223,6 +223,71 @@ def test_a_run_that_fails_on_its_pod_is_fetched_and_its_pod_deleted(tmp_path, ru
     assert of(out, "fetched") and of(out, "pod_deleted")[0]["deleted"] and not runpod.pods
 
 
+def test_a_run_that_failed_on_its_pod_is_carried_on_on_a_new_one(tmp_path, runpod, capsys):
+    """`remote continue runpod RUN`: the first run's pod is gone (deleted once it was fetched), so a new pod is made
+    for a new run, given the first one's finished steps: only what was left runs there."""
+    nodes = [work(tmp_path, "a"), work(tmp_path, "b", "$nodes.a.out", fail_unless=str(tmp_path / "mended")),
+             work(tmp_path, "c", "$nodes.b.out")]
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, nodes)), "--allow-uploads", "--max-cost-usd", "5")
+    first = of(out, "run.created")[0]["run"]
+    assert code == 1 and of(out, "run.finished")[-1]["status"] == "failed" and of(out, "fetched") and not runpod.pods
+    (tmp_path / "mended").write_text("")
+    # without a cap of its own it has what the first run had left, which a pod's reservation must fit in
+    code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--dry-run")
+    [plan] = of(out, "remote_plan")
+    assert plan["pod"]["run_max_cost_usd"] < 5
+    # and of that only what its API steps had left: not what the first pod's reservation did not cost
+    had = json.loads(remote_run.record(first).read_text())
+    assert plan["pod"]["run_max_cost_usd"] == pytest.approx(had["graph_doc"]["policy"]["max_cost_usd"], abs=1e-3)
+    code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--max-cost-usd", "5")
+    assert code == 0, [(o.get("node"), o.get("kind"), o.get("message"), o.get("problems")) for o in out if o["type"] in ("event", "error")]
+    run = of(out, "run.created")[0]["run"]
+    assert run != first and len(of(out, "pod")) == 1 and of(out, "fetched")[0]["run"] == run
+    assert of(out, "pod_deleted")[0]["deleted"] and not runpod.pods
+    started = [o["node"] for o in out if o["type"] == "event" and o["kind"] == "task.started"]
+    assert started == ["b", "c"]   # a was given as done
+    code, out = perception(capsys, "status", run)
+    [status] = of(out, "status")
+    assert status["status"] == "succeeded" and status["max_cost_usd"] == 5
+    assert {t["node"]: t["state"] for t in status["tasks"]} == dict.fromkeys("abc", "succeeded")
+    # carried on once: asked again, no second pod is planned or made for it
+    code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--dry-run")
+    assert code == 1 and f"was carried on as run {run}" in str(of(out, "error")[0]["problems"]) and not runpod.pods, out
+
+
+def test_a_step_given_as_done_decides_nothing_of_the_new_pod(tmp_path, runpod, monkeypatch):
+    """Review of #68: the pod's checks counted every step of the graph. An API step that had finished (and been paid
+    for) was estimated against what the run had left, so the start was refused until the cap was raised by a step that
+    would not run; and a finished step's GPU memory ruled GPUs out."""
+    from types import SimpleNamespace
+    from perception import cli
+    from perception.ir import compile_graph
+    from perception.manifests import Registry
+    from test_remote_run import NODES
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"x")
+    doc = {"schema_version": 1, "pipeline": "t", "inputs": {"video": {"type": "video.v1", "uri": str(video)}},
+           "policy": {"placement": "hybrid", "privacy": "local-preferred", "allow_upload": ["video", "frames"], "max_cost_usd": 3},
+           "nodes": [{"id": "shots", "uses": "test.layer@1.0.0", "inputs": {"video": "$inputs.video"}},
+                     {"id": "captions", "uses": "test.refine@1.0.0", "inputs": {"shots": "$nodes.shots.shots"}, "config": {"model": "dear"}}]}
+    args = SimpleNamespace(linger_min=30, nodes=[str(NODES)])
+    graph = compile_graph(doc, Registry.load(NODES))
+    object.__setattr__(graph.nodes["captions"].manifest, "service", "Test API")   # as a step a hosted API does the work of
+    monkeypatch.setattr(pod_run, "unknown_units_usd", lambda cost, config, video_s: 20.0)   # its shots cannot be counted yet
+    whole, rp = cli._pod_plan(args, graph, doc, rp := {"problems": []})[0], rp
+    assert whole["api_usd"] >= 20 and any("API steps estimated" in p for p in rp["problems"])
+    left, rp = cli._pod_plan(args, graph, doc, rp := {"problems": []}, done={"captions"})[0], rp
+    assert left["api_usd"] == 0 and not any("API steps estimated" in p for p in rp["problems"]), rp
+    # and its GPU memory: more than any pod's card has, in a step that will not run there
+    runner = graph.nodes["captions"].manifest.runners[0]
+    object.__setattr__(runner, "accelerator", "cuda")
+    object.__setattr__(runner, "minimum_vram_gb", 500)
+    cli._pod_plan(args, graph, doc, rp := {"problems": []})
+    assert any("needs a GPU with 500 GB" in p for p in rp["problems"]), rp
+    cli._pod_plan(args, graph, doc, rp := {"problems": []}, done={"captions"})
+    assert not any("needs a GPU" in p for p in rp["problems"]), rp
+
+
 def test_the_imported_run_keeps_the_cap_it_was_given(tmp_path, runpod, capsys):
     """Review of #53: its spend here includes the pod, so its cap here is the run's own, not the one the coordinator
     there had (that less the reservation)."""
