@@ -985,7 +985,12 @@ def cmd_remote(args):
                                    f"runpod {run_id}` deletes it")
                 rp["pod"], doc = _pod_plan(args, graph, doc, rp, done=set(finished))
                 secrets = {k: v for k, v in secrets.items() if k not in pod_run.NEVER_SENT}
-            if Store(home()).db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone() and not remote_run.record(run_id).exists():
+            here = Store(home()).db.execute("SELECT continued_here FROM runs WHERE id=?", (run_id,)).fetchone()
+            if here and here["continued_here"]:
+                # carried on here (`continue`): this store's own from then on. Resumed on its host as well it would
+                # spend in two places, each under the whole cap, and nothing made there would be imported (review of #67)
+                return problem(f"run {run_id} was carried on on this machine (perception continue): it is no longer {host.name}'s to resume")
+            if here and not remote_run.record(run_id).exists():
                 # one of this store's own runs (review of #46): it would run there, spend, and never be imported
                 return problem(f"run {run_id} is a run of this machine's, not one it started on a host" if args.run_id
                                else f"run {run_id} exists here already: try again")
