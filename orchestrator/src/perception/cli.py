@@ -394,6 +394,21 @@ def cmd_resume(args):
     return _run(coord, args.run_id, args.json, after=last_event(coord.store, args.run_id))
 
 
+def _pod_not_deleted(run_id: str) -> str | None:
+    """Why a run is not carried on yet, if it has a pod that is not deleted: the pod is billed until it is, against a
+    reservation that is part of the run's cap, and only once it is deleted and charged is what the run has left known
+    (_pod_reservation_released). `remote cancel runpod RUN` brings the run here and deletes it (review of #67)."""
+    from . import remote_run
+    try:
+        pod = json.loads(remote_run.record(run_id).read_text()).get("pod") or {}
+    except (OSError, ValueError):
+        return None
+    if not pod or pod.get("deleted"):
+        return None
+    return (f"run {run_id}'s pod is not deleted yet (it is billed until it is): perception remote cancel runpod {run_id} "
+            "deletes it, then continue the run")
+
+
 def _pod_reservation_released(store: Store, run_id: str) -> None:
     """A run carried on after its pod was deleted no longer holds what the pod's reservation did not cost. While the
     pod existed the run's cap was what its API steps may spend and the pod's reservation (_pod_plan); carried on with
@@ -436,6 +451,12 @@ def cmd_continue(args):
         why = (f"run {args.run_id} was started on {there} since it was last fetched: "
                f"perception remote fetch {there} {args.run_id}, then continue it (if {there} is gone for good: "
                f"perception continue {args.run_id} --not-fetched)")
+        if args.json:
+            emit("error", problems=[why])
+        else:
+            print(f"perception continue: {why}", file=sys.stderr)
+        return 1
+    if why := _pod_not_deleted(args.run_id):
         if args.json:
             emit("error", problems=[why])
         else:
