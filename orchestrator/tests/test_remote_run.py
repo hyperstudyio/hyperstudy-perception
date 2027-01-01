@@ -1325,6 +1325,35 @@ def test_a_run_started_again_on_its_host_is_not_carried_on_here_until_it_is_fetc
     assert of(out, "run.finished") and len(executions(Path(rec), "b")) == ran + 1, out
 
 
+def test_a_start_under_way_and_a_continue_here_find_each_other(tmp_path, lab, capsys):
+    """Review of #67: the start said so only once its copy and video were there (minutes), and a continue here in
+    that time went ahead beside it. Now it says so before anything is sent, holding the lock the continue holds."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec, fail="input", fail_until=1)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert remote_run.started_since_import(run) is None
+    remote_run.starting(run)                                   # as a start does first
+    assert remote_run.started_since_import(run) == "lab"
+    code, out = perception(capsys, "continue", run)
+    assert code == 1 and "since it was last fetched" in str(of(out, "error")[0]["problems"]), out
+    # a record from before this was kept says nothing: a run that may be going there is fetched first, and one with
+    # nowhere to run (its pod deleted) is not held up
+    path = remote_run.record(run)
+    had = {k: v for k, v in json.loads(path.read_text()).items() if k != "started_since_import"}
+    path.write_text(json.dumps(had))
+    assert remote_run.started_since_import(run) == "lab"
+    path.write_text(json.dumps({**had, "pod": {"deleted": True}}))
+    assert remote_run.started_since_import(run) is None
+    path.write_text(json.dumps({**had, "started_since_import": False}))
+    # and the other way: carried on here, a start of it there stops before anything is sent
+    Store(tmp_path / "mac").db.execute("UPDATE runs SET continued_here=1 WHERE id=?", (run,)).connection.commit()
+    with pytest.raises(remote_run.RemoteError, match="carried on on this machine"):
+        remote_run.starting(run)
+    assert remote_run.started_since_import(run) is None
+
+
 def test_a_hosts_events_do_not_make_a_run_this_stores_own(tmp_path, lab, capsys):
     """Security review of #67: what says a run was carried on here is the run's own column, which only `continue`
     here sets. A host's events come with its run: one named as this store's own event would have had every later

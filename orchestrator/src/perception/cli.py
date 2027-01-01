@@ -441,7 +441,12 @@ def cmd_continue(args):
     after = last_event(coord.store, args.run_id)
     from .scheduler import LeaseHeld
     try:
-        coord.carry_on(args.run_id)
+        # holding the run's import lock, as a start of it on its host does to say it is starting (remote_run.starting):
+        # of the two asked at once, one finds the other
+        with remote_run.importing(args.run_id):
+            if there := remote_run.started_since_import(args.run_id):
+                raise ValueError(f"run {args.run_id} is being started on {there}")
+            coord.carry_on(args.run_id)
         if args.allow_uploads:   # only for a run this carries on: one refused (still running elsewhere) is as it was
             coord.allow_uploads(args.run_id)
     except GraphError as e:   # a step's node is gone or changed since: the run's graph no longer compiles here

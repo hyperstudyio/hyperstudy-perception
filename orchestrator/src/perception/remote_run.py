@@ -456,6 +456,7 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
     if "host" not in had:   # never started (a record of only its pod: one made for it a moment ago, pod_run.launch)
         record(run).parent.mkdir(parents=True, exist_ok=True)
         record(run).write_text(json.dumps({**had, **mine}))
+    starting(run)
     remote.copy, remote.interpreter   # the copy and its environment before the video: a host that cannot run it gets no clip
     had = json.loads(record(run).read_text())
     if "copy" not in had:   # the copy it started with: status, attach and fetch call it (Remote.use_copy_of)
@@ -478,10 +479,7 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
     had = json.loads(record(run).read_text())
     # from here the run may be going there, answered or not (a pod's --run-id: review of #53); not answered yet, as a
     # resume's start may find the run gone from there and make it again (review of #55)
-    # (started_since_import: what this store has of the run is from before this start, until the next import of it:
-    # `continue` here waits for that, review of #67)
-    record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k != "start_answered"}, "start_sent": True,
-                                       "started_since_import": True}))
+    record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k != "start_answered"}, "start_sent": True}))
     got = remote.call("start", data=data)
     had = json.loads(record(run).read_text())
     if not had.get("start_answered"):   # the run is there from now: one it then has no longer was lost (review of #55)
@@ -674,7 +672,25 @@ def started_since_import(run: str) -> str | None:
         had = json.loads(record(run).read_text())
     except (OSError, ValueError):
         return None
-    return str(had.get("host") or "its host") if had.get("started_since_import") else None
+    if "started_since_import" in had:
+        since = had["started_since_import"]
+    else:
+        # a record from before this was kept: a run whose start was sent may have been started again since its last
+        # import, unless it has nowhere to run (its pod deleted). One fetch settles it (an import writes the answer)
+        since = bool(had.get("start_sent")) and not (had.get("pod") or {}).get("deleted")
+    return str(had.get("host") or "its host") if since else None
+
+
+def starting(run: str) -> None:
+    """A start of RUN on its host is under way, from before anything of it is sent (the copy, the video: minutes) until
+    the next import of the run: `continue` here is refused meanwhile (started_since_import). And a run carried on here
+    is not started there. Each is decided holding the run's import lock, as `continue` decides (cli.cmd_continue), so
+    of a start and a continue asked at once one finds the other (review of #67)."""
+    with importing(run):
+        here = Store(home()).db.execute("SELECT continued_here FROM runs WHERE id=?", (run,)).fetchone()
+        if here and here["continued_here"]:
+            raise RemoteError(f"run {run} was carried on on this machine (perception continue): it is no longer its host's to resume")
+        record(run).write_text(json.dumps({**json.loads(record(run).read_text()), "started_since_import": True}))
 
 
 @contextlib.contextmanager
