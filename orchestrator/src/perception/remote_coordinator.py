@@ -324,6 +324,12 @@ def prune(store: Store, keep_s: float, min_free_gb: float | None, starting: str 
         return _prune(store, keep_s, min_free_gb, starting)
 
 
+def kept_folders(store: Store) -> list[Path]:
+    """Where a store keeps replies, each holding a folder a run: its own steps' (kept/), and each other machine's
+    (kept-from/MACHINE/)."""
+    return [store.root / "kept", *(p for p in (store.root / "kept-from").glob("*") if p.is_dir() and not p.is_symlink())]
+
+
 def last_activity(store: Store, run: str) -> float:
     """When anything last happened in a run: its last event, or a task's start or end, or its creation."""
     row = store.db.execute("SELECT MAX(x) FROM (SELECT MAX(at) AS x FROM events WHERE run_id=? UNION ALL "
@@ -338,6 +344,13 @@ def _prune(store: Store, keep_s: float, min_free_gb: float | None, starting: str
     from .hosts import MIN_FREE_GB
     if any(p.is_file() and alive(p.parent.name) for p in (home() / "remote").glob("*/coordinator.pid")):
         return []
+    # the kept replies of a run no row names any more (a prune stopped after its rows went): whenever a prune looks,
+    # not only when it removes a run, so none stays past the keep period waiting for another run to end (review of #66)
+    known = {r["id"] for r in store.db.execute("SELECT id FROM runs")}
+    for base in kept_folders(store):
+        for folder in base.glob("*"):
+            if folder.name not in known and folder.name != starting:
+                _shutil.rmtree(folder, ignore_errors=True)
     # ended runs, oldest first; and a run left `running` by a coordinator that died (the host restarted) and was never
     # resumed, once nothing has happened in it for the keep period and no node it started still runs (review of #46)
     runs = [(r["id"], r["finished_at"]) for r in store.db.execute(
@@ -369,13 +382,9 @@ def _prune(store: Store, keep_s: float, min_free_gb: float | None, starting: str
     # again, never folders no row names (and a run no longer listed has nothing left of it)
     for run in gone:
         _shutil.rmtree(store.root / "work" / run, ignore_errors=True)
-        _shutil.rmtree(store.root / "kept" / run, ignore_errors=True)   # the replies its steps paid for: study data too
+        for base in kept_folders(store):   # the replies its steps paid for: study data too
+            _shutil.rmtree(base / run, ignore_errors=True)
         _shutil.rmtree(home() / "remote" / run, ignore_errors=True)   # its holds on its inputs go with it
-    # and the kept replies of a run no row names any more (a prune stopped after its rows went, a folder left behind)
-    known = {r["id"] for r in store.db.execute("SELECT id FROM runs")} - set(gone)
-    for folder in (store.root / "kept").glob("*"):
-        if folder.name not in known and folder.name != starting:
-            _shutil.rmtree(folder, ignore_errors=True)
     with store.tx() as db:
         for run in gone:
             for table, col in (("events", "run_id"), ("tasks", "run_id"), ("runs", "id")):

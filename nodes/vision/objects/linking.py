@@ -14,33 +14,13 @@ from __future__ import annotations
 import numpy as np
 
 from garments import Series, body_person, inside, regions
+from haiku import check_classes, check_views   # noqa: F401  (the checks of Haiku's answers: with the calls, haiku.py)
 
 
 def clean_names(names: list[str], limit: int) -> list[str]:
     """A shot's object names as the bake-off kept them: stripped, lower case, the first of repeats, the first `limit`
     (the schema cannot cap a list; the prompt asks for the most prominent first)."""
     return list(dict.fromkeys(n.strip().lower() for n in names if n.strip()))[:limit]
-
-
-def check_classes(names: list[str], answer: list[dict]) -> dict[str, dict]:
-    """The name classification's answer as {name: {family, kind, worn}}; ValueError unless it covers exactly these
-    names. Families are compared in lower case."""
-    classes = {c["name"].strip().lower(): {k: c[k] for k in ("family", "kind", "worn")} for c in answer}
-    missing, extra = set(names) - set(classes), set(classes) - set(names)
-    if missing or extra:
-        raise ValueError(f"name classification does not match the vocabulary: missing {sorted(missing)}, "
-                         f"unexpected {sorted(extra)}")
-    for c in classes.values():
-        c["family"] = c["family"].strip().lower()
-    return classes
-
-
-def check_views(answer: list[dict], n: int) -> dict[int, str]:
-    """A crop check's verdict per view (1..n); ValueError unless it answers every view once."""
-    verdicts = {a["view"]: a["verdict"] for a in answer}
-    if sorted(verdicts) != list(range(1, n + 1)) or len(answer) != n:
-        raise ValueError(f"the crop check answered views {sorted(a['view'] for a in answer)}, expected 1..{n}")
-    return verdicts
 
 
 # --- geometry -------------------------------------------------------------------------------------------------------

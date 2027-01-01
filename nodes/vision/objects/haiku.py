@@ -32,6 +32,27 @@ import json
 
 from perception_node import NodeError
 
+
+def check_classes(names: list[str], answer: list[dict]) -> dict[str, dict]:
+    """The name classification's answer as {name: {family, kind, worn}}; ValueError unless it covers exactly these
+    names. Families are compared in lower case."""
+    classes = {c["name"].strip().lower(): {k: c[k] for k in ("family", "kind", "worn")} for c in answer}
+    missing, extra = set(names) - set(classes), set(classes) - set(names)
+    if missing or extra:
+        raise ValueError(f"name classification does not match the vocabulary: missing {sorted(missing)}, "
+                         f"unexpected {sorted(extra)}")
+    for c in classes.values():
+        c["family"] = c["family"].strip().lower()
+    return classes
+
+
+def check_views(answer: list[dict], n: int) -> dict[int, str]:
+    """A crop check's verdict per view (1..n); ValueError unless it answers every view once."""
+    verdicts = {a["view"]: a["verdict"] for a in answer}
+    if sorted(verdicts) != list(range(1, n + 1)) or len(answer) != n:
+        raise ValueError(f"the crop check answered views {sorted(a['view'] for a in answer)}, expected 1..{n}")
+    return verdicts
+
 MODEL = "claude-haiku-5-5"
 PRICE_PER_MTOK = (0.10, 0.50)   # input, output (USD), prompts up to 100K tokens
 MAX_OBJECTS = 8                 # names per shot; each is a separate SAM 3 text prompt on every frame
@@ -212,7 +233,11 @@ class Haiku:
         self.client = anthropic.Anthropic(api_key=api_key)
         self.spend = spend
 
-    def ask(self, content: list, schema: dict, max_tokens: int = 1000):
+    def ask(self, content: list, schema: dict, max_tokens: int = 1000, accept=None):
+        """`accept(reply)`: the caller's own check that the reply answers what was asked (every view, exactly these
+        names), raising ValueError if not. A reply is kept only once it passes: one kept and then refused would be
+        given again to every later attempt, which would fail the same way (review of #66). A kept reply that does not
+        pass (kept by an earlier version) is asked for again."""
         import anthropic
         request = dict(model=MODEL, max_tokens=max_tokens, messages=[{"role": "user", "content": content}],
                        output_config={"effort": "medium", "format": {"type": "json_schema", "schema": schema}})
@@ -220,7 +245,12 @@ class Haiku:
         sent = {"call": "haiku", "model": MODEL, "output_config": request["output_config"],
                 "content": hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()}
         if self.keeper is not None and (reply := self.keeper.kept(sent, schema["required"])) is not None:
-            return reply
+            try:
+                if accept is not None:
+                    accept(reply)
+                return reply
+            except (ValueError, KeyError, TypeError):
+                pass   # not an answer to this: asked again, and the new reply replaces it
         try:
             if max_tokens >= self.STREAM_FROM:
                 with self.client.messages.stream(**request) as stream:
@@ -233,6 +263,8 @@ class Haiku:
             raise NodeError("input", "the Anthropic API rejected the key (ANTHROPIC_API_KEY)") from None
         self.spend(response.usage.input_tokens, response.usage.output_tokens)   # billed even if the reply is then rejected
         reply = reply_json(response)
+        if accept is not None:
+            accept(reply)
         if self.keeper is not None:
             self.keeper.keep(sent, reply)
         return reply
@@ -245,7 +277,8 @@ class Haiku:
         answer, families = [], []
         for batch in name_batches(names):
             got = self.ask([{"type": "text", "text": names_prompt(batch, families)}], NAMES_SCHEMA,
-                           max_tokens=name_classes_max_tokens(len(batch)))["names"]
+                           max_tokens=name_classes_max_tokens(len(batch)),
+                           accept=lambda reply, batch=batch: check_classes(batch, reply["names"]))["names"]
             answer += got
             # once each, as linking.check_classes compares them: whatever their case and the space around them
             families += [f for f in dict.fromkeys(e["family"].strip().lower() for e in got) if f not in families]
@@ -257,4 +290,5 @@ class Haiku:
         for k, strip in enumerate(strips, 1):
             content += [{"type": "text", "text": f"view {k}"}, jpeg_block(strip)]
         content.append({"type": "text", "text": verify_instructions(label, len(strips))})
-        return self.ask(content, VERIFY_SCHEMA, max_tokens=4000)["views"]
+        return self.ask(content, VERIFY_SCHEMA, max_tokens=4000,
+                        accept=lambda reply: check_views(reply["views"], len(strips)))["views"]
