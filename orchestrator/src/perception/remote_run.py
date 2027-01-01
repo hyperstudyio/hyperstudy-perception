@@ -600,9 +600,10 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
         remote.send_input(Path(mine["inputs"][name]), inputs[name]["sha256"], run, name)
     # a run that carries one on: the steps this record gives it as done (the first start's: a start asked again gives
     # the same), each result a step still to run reads sent as the inputs are, and the replies kept for those steps
-    seeded = json.loads(record(run).read_text()).get("seeded") or {}
+    now = json.loads(record(run).read_text())
+    seeded = now.get("seeded") or {}
     seeds, kept, kept_from = {}, {}, {}
-    if seeded:
+    if now.get("continues"):
         store = Store(home())
         read = {(r.node, r.name) for n, node in graph.nodes.items() if n not in seeded for r in node.inputs.values() if r.node in seeded}
         for node_id, given in seeded.items():
@@ -615,9 +616,11 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
                         raise RemoteError(f"{node_id}.{name} of run {json.loads(record(run).read_text()).get('continues')} is no longer in this store")
                     remote.send_input(art.path, art.hash, run, f"{node_id}-{name}", tree=art.shape == "tree")
             seeds[node_id] = {"outputs": outs, "usage": _usage(given["usage"]), "runner": given["runner"]}
+        # (whether or not any step had finished: a run whose first paid step stopped partway has replies and no
+        # step done, and is the run this is for: review of #68)
         kept, kept_from = kept_replies_of(store, run, [n for n in graph.nodes if n not in seeded])
     spec = {"run": run, "graph": sent, "inputs": inputs, "allow_uploads": allow_uploads, "allow_downloads": allow_downloads,
-            **({"seeds": seeds, "kept": kept, "kept_from": kept_from} if seeded else {}),
+            **({"seeds": seeds, "kept": kept, "kept_from": kept_from} if now.get("continues") else {}),
             "nodes": remote.nodes, "keys": keys, "hf_account": account,
             # the host's retention, for the runs coordinated there (remote_coordinator.prune)
             "keep_s": remote.host.keep_s, "min_free_gb": remote.host.min_free_gb,

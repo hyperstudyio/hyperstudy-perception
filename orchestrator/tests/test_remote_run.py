@@ -448,6 +448,20 @@ def test_a_run_that_failed_here_is_carried_on_there(tmp_path, lab, capsys):
     assert json.loads(Path(json.loads(got["c"]["outputs"])["out"]["path"]).read_text()) == {"value": 103}
 
 
+def test_a_run_with_no_step_finished_is_carried_on_there_with_the_replies_it_paid_for(tmp_path, lab, capsys):
+    """Review of #68: the replies went only with a run that had a finished step to give, so a run whose first paid
+    step stopped partway (the case this is for) paid for every call again on the host."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("b", record_dir=rec, ask="q", fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed" and json.loads((Path(rec) / "b-1.asked").read_text()) is True
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    assert json.loads((Path(rec) / "b-1.asked").read_text()) is False      # not asked again there
+
+
 def test_a_kept_reply_the_host_names_anywhere_but_its_runs_folder_is_refused():
 
     hex64 = "ab" * 32
