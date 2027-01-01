@@ -1131,12 +1131,11 @@ def _pod_fetch(args, remote, run_id: str, secrets: dict) -> int:
     its linger window ends."""
     from . import pod_run, remote_run
     with remote_run.importing(run_id):
-        pod = json.loads(remote_run.record(run_id).read_text()).get("pod") or {}
-        if pod.get("deleted"):   # while this command waited: `remote cancel` beside the `remote run` following the run
+        if pod := _pod_ended(run_id):   # the run this command followed was canceled beside it
             if args.json:
                 emit("pod_deleted", run=run_id, pod=pod.get("id"), deleted=True, cost_usd=pod.get("cost_usd"), may_still_run=None)
             else:
-                print(f"run {run_id}: another command ended its pod" + (" and imported the run" if pod.get("fetched") else ""))
+                print(f"run {run_id}: its pod was ended already" + (", and the run imported" if pod.get("fetched") else ""))
             return 0
         try:
             _pod_import(args, remote, run_id)
@@ -1145,6 +1144,16 @@ def _pod_fetch(args, remote, run_id: str, secrets: dict) -> int:
                                                       f"{pod_run.NAME} {run_id}` tries again") from None
         _pod_charge(run_id, _pod_delete(args, run_id, secrets), imported=True)
     return 0
+
+
+def _pod_ended(run_id: str) -> dict | None:
+    """The run's pod, if it is deleted already: what a command finds once it holds the run (importing) when another
+    ended the pod while it waited (`remote cancel` beside the `remote run` following the run, in either order). Nothing
+    is left for it to ask the pod, import or delete."""
+    from . import remote_run
+    rec = remote_run.record(run_id)
+    pod = (json.loads(rec.read_text()).get("pod") or {}) if rec.exists() else {}
+    return pod if pod.get("deleted") else None
 
 
 def _pod_import(args, remote, run_id: str):
@@ -1188,6 +1197,14 @@ def _pod_cancel(args, remote, run_id: str, why: str | None = None) -> int:
     from .remote_driver import Unreachable
     problems, imported = [], False
     with remote_run.importing(run_id):   # not beside the import of a command following the run
+        if pod := _pod_ended(run_id):   # fetched and deleted while this command waited: as cmd_remote says of one
+            said = (f"run {run_id}'s pod was deleted" + (" after its run was fetched" if pod.get("fetched") else "")
+                    + f" (it cost about ${pod.get('cost_usd', 0):.2f})")
+            if args.json:
+                emit("error", problems=[said])
+            else:
+                print("perception remote: " + shown(said), file=sys.stderr)
+            return 1
         try:
             got = remote.call("cancel", run_id)
             if args.json:

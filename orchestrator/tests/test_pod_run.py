@@ -594,6 +594,24 @@ def test_a_command_following_a_run_another_command_ended_does_not_import_it_agai
     assert [e["type"] for e in said] == ["pod_deleted"] and said[0]["deleted"]
 
 
+def test_a_cancel_that_waited_for_the_run_to_be_fetched_finds_its_pod_ended(tmp_path, runpod, capsys):
+    """The other order: the command following the run imports it and deletes its pod first. The cancel asks no pod
+    (there is none), and says what `remote cancel` says of a run fetched before it was asked, not that the run's
+    spend is unknown."""
+    import argparse
+    from perception import cli
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, [work(tmp_path, "a")])),
+                           "--allow-uploads", "--max-cost-usd", "5")
+    assert code == 0, out
+    run = of(out, "run.created")[0]["run"]
+    assert record_of(run)["pod"]["deleted"] and record_of(run)["pod"]["fetched"]
+    code, out = perception(capsys, "remote", "cancel", "runpod", run)
+    asked = of(out, "error")[0]["problems"]
+    assert cli._pod_cancel(argparse.Namespace(json=True), None, run) == 1   # past cmd_remote's own look at the record
+    said = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["type"] for e in said] == ["error"] and said[0]["problems"] == asked and "after its run was fetched" in asked[0]
+
+
 def test_one_command_at_a_time_imports_a_run(tmp_path, runpod):
     import subprocess, sys, time
     from perception import remote_run
