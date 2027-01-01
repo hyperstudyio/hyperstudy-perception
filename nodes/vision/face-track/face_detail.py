@@ -20,6 +20,7 @@ Standard library only: the node passes each sample's py-feat row as a mapping fr
 row's mesh values in MESH order (the mesh), or the face's embedding, EMBEDDING's columns in order (the embeddings).
 """
 
+import json
 import math
 from collections.abc import Iterable, Mapping, Sequence
 
@@ -90,8 +91,23 @@ def picked(table, columns: Sequence[str]):
 def side_file(tracks: Sequence[Sequence[tuple[float, Mapping[str, float]]]], aus: Sequence[str]) -> dict:
     """The side file for the faces layer's tracks, in the layer's order (track i is face:i): each track is its
     samples' (t, py-feat row)."""
-    return {"au_names": list(aus), "emotion_names": EMOTIONS, "angles": ANGLES,
-            "tracks": {f"face:{i}": [sample(t, row, aus) for t, row in rows] for i, rows in enumerate(tracks)}}
+    return {**head(aus), "tracks": {f"face:{i}": [sample(t, row, aus) for t, row in rows] for i, rows in enumerate(tracks)}}
+
+
+def head(aus: Sequence[str]) -> dict:
+    """The side file without its tracks."""
+    return {"au_names": list(aus), "emotion_names": EMOTIONS, "angles": ANGLES}
+
+
+def write(path, head: dict, tracks: Iterable[list[dict]]) -> None:
+    """A side file written a track at a time: `head`, then "tracks", {"face:i": track i's samples}, the bytes
+    json.dumps gives the whole document with separators (",", ":") (as Node.write_json writes one). Not built whole
+    first: a film's samples as Python lists are 80 kB a face (3.5 GB for 42,558 faces), most of it the mesh."""
+    with open(path, "w") as f:
+        f.write(json.dumps(head, separators=(",", ":"))[:-1] + ',"tracks":{')
+        for i, samples in enumerate(tracks):
+            f.write(("," if i else "") + f'"face:{i}":' + json.dumps(samples, separators=(",", ":")))
+        f.write("}}")
 
 
 def reference() -> dict:
@@ -117,8 +133,12 @@ def mesh_sample(t: float, values: Sequence[float]) -> dict:
 def mesh_file(tracks: Sequence[Sequence[tuple[float, Sequence[float]]]]) -> dict:
     """The mesh side file for the faces layer's tracks, in the layer's order (track i is face:i): each track is its
     samples' (t, mesh values in MESH order)."""
-    return {"points": MESH_POINTS, "layout": MESH_LAYOUT,
-            "tracks": {f"face:{i}": [mesh_sample(t, values) for t, values in rows] for i, rows in enumerate(tracks)}}
+    return {**mesh_head(), "tracks": {f"face:{i}": [mesh_sample(t, values) for t, values in rows] for i, rows in enumerate(tracks)}}
+
+
+def mesh_head() -> dict:
+    """The mesh side file without its tracks."""
+    return {"points": MESH_POINTS, "layout": MESH_LAYOUT}
 
 
 def mesh_reference() -> dict:
@@ -143,8 +163,12 @@ def embedding_sample(t: float, values: Sequence[float]) -> dict:
 def embeddings_file(tracks: Sequence[Sequence[tuple[float, Sequence[float]]]]) -> dict:
     """The embeddings side file for the faces layer's tracks, in the layer's order (track i is face:i): each track is
     its samples' (t, embedding)."""
-    return {"model": EMBEDDING_MODEL, "dims": EMBEDDING_DIMS, "normalised": EMBEDDING_NORMALISED,
-            "tracks": {f"face:{i}": [embedding_sample(t, values) for t, values in rows] for i, rows in enumerate(tracks)}}
+    return {**embeddings_head(), "tracks": {f"face:{i}": [embedding_sample(t, values) for t, values in rows] for i, rows in enumerate(tracks)}}
+
+
+def embeddings_head() -> dict:
+    """The embeddings side file without its tracks."""
+    return {"model": EMBEDDING_MODEL, "dims": EMBEDDING_DIMS, "normalised": EMBEDDING_NORMALISED}
 
 
 def embeddings_reference() -> dict:

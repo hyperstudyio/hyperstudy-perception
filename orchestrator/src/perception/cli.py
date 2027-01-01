@@ -1130,12 +1130,20 @@ def _pod_fetch(args, remote, run_id: str, secrets: dict) -> int:
     """Import a run that ended on its pod, then delete the pod. A fetch that fails leaves the pod for another try until
     its linger window ends."""
     from . import pod_run, remote_run
-    try:
-        _pod_import(args, remote, run_id)
-    except remote_run.RemoteError as e:
-        raise remote_run.RemoteError(*e.problems, f"the pod stays until its linger window ends: `perception remote fetch "
-                                                  f"{pod_run.NAME} {run_id}` tries again") from None
-    _pod_charge(run_id, _pod_delete(args, run_id, secrets), imported=True)
+    with remote_run.importing(run_id):
+        pod = json.loads(remote_run.record(run_id).read_text()).get("pod") or {}
+        if pod.get("deleted"):   # while this command waited: `remote cancel` beside the `remote run` following the run
+            if args.json:
+                emit("pod_deleted", run=run_id, pod=pod.get("id"), deleted=True, cost_usd=pod.get("cost_usd"), may_still_run=None)
+            else:
+                print(f"run {run_id}: another command ended its pod" + (" and imported the run" if pod.get("fetched") else ""))
+            return 0
+        try:
+            _pod_import(args, remote, run_id)
+        except remote_run.RemoteError as e:
+            raise remote_run.RemoteError(*e.problems, f"the pod stays until its linger window ends: `perception remote fetch "
+                                                      f"{pod_run.NAME} {run_id}` tries again") from None
+        _pod_charge(run_id, _pod_delete(args, run_id, secrets), imported=True)
     return 0
 
 
@@ -1179,19 +1187,20 @@ def _pod_cancel(args, remote, run_id: str, why: str | None = None) -> int:
     from . import remote_run
     from .remote_driver import Unreachable
     problems, imported = [], False
-    try:
-        got = remote.call("cancel", run_id)
-        if args.json:
-            emit("canceled", run=run_id, host=remote.host.name, canceled=got["canceled"], status=got["status"])
-        else:
-            print(f"run {run_id}: canceled on its pod" if got["canceled"] else shown(f"run {run_id} had ended on its pod: {got['status']}"))
-        _pod_import(args, remote, run_id)
-        imported = True
-    except (remote_run.RemoteError, Unreachable) as e:
-        problems.append(f"the pod could not be asked ({'; '.join(e.problems) if isinstance(e, remote_run.RemoteError) else e}): "
-                        "deleting it ended the run, and what the run spent there is not known here")
-    finally:
-        pod = _pod_delete(args, run_id, load_secrets())
+    with remote_run.importing(run_id):   # not beside the import of a command following the run
+        try:
+            got = remote.call("cancel", run_id)
+            if args.json:
+                emit("canceled", run=run_id, host=remote.host.name, canceled=got["canceled"], status=got["status"])
+            else:
+                print(f"run {run_id}: canceled on its pod" if got["canceled"] else shown(f"run {run_id} had ended on its pod: {got['status']}"))
+            _pod_import(args, remote, run_id)
+            imported = True
+        except (remote_run.RemoteError, Unreachable) as e:
+            problems.append(f"the pod could not be asked ({'; '.join(e.problems) if isinstance(e, remote_run.RemoteError) else e}): "
+                            "deleting it ended the run, and what the run spent there is not known here")
+        finally:
+            pod = _pod_delete(args, run_id, load_secrets())
     _pod_charge(run_id, pod, imported)
     if why:
         problems = [why, *problems] if problems else [f"{why}: it was canceled there, imported and its pod deleted"]

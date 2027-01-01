@@ -123,7 +123,14 @@ def detection_rows(fex, fps):
     """py-feat rows -> detections kept for tracking (size and score filtered), with ArcFace embeddings."""
     emotion_cols = list(fex.emotion_columns)
     rows = []
-    for index, r in fex.iterrows():
+    # by column, not fex.iterrows(): the table has text columns, so pandas builds every row and column as Python
+    # objects for that first (3 GB for 30,000 faces; the node's tracking.read)
+    names = list(dict.fromkeys(("frame", "FaceRectX", "FaceRectY", "FaceRectWidth", "FaceRectHeight", "FaceScore", "Yaw", "Pitch",
+                                "gaze_yaw", "gaze_pitch", *emotion_cols, *MOUTH_AUS)))
+    values = fex.loc[:, names].to_numpy(np.float64)
+    embeddings = fex.loc[:, [f"Identity_{i + 1}" for i in range(512)]].to_numpy(np.float32)
+    for at, index in enumerate(fex.index):
+        r = dict(zip(names, values[at]))
         if (np.isnan(r["FaceRectX"]) or min(r["FaceRectWidth"], r["FaceRectHeight"]) < MIN_FACE_PX
                 or r["FaceScore"] < MIN_FACE_SCORE):
             continue
@@ -131,7 +138,7 @@ def detection_rows(fex, fps):
             "index": index, "t": round(float(r["frame"]) / fps, 3), "frame": int(r["frame"]),
             "box": [float(r["FaceRectX"]), float(r["FaceRectY"]), float(r["FaceRectWidth"]), float(r["FaceRectHeight"])],
             "score": float(r["FaceScore"]),
-            "embedding": np.array([r[f"Identity_{i + 1}"] for i in range(512)], dtype=np.float32),
+            "embedding": embeddings[at].copy(),
             "yaw": float(r["Yaw"]), "pitch": float(r["Pitch"]),
             "gaze_yaw": float(r["gaze_yaw"]), "gaze_pitch": float(r["gaze_pitch"]),
             "emotions": {c: float(r[c]) for c in emotion_cols},

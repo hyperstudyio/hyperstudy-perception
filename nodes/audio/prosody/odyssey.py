@@ -38,12 +38,20 @@ EPSILON = 0.000001
 RATE = 16000
 # WavLM's convolutional feature encoder needs 400 samples (25 ms) for one frame: a shorter clip has no output
 MIN_SAMPLES = 400
-# The longest clip in one pass, 30 s. WavLM attends over all of a clip, so a pass's memory grows with the square of its
-# length: on CUDA 1.44 GB for 10 s, 1.93 for 30 s, 3.98 for 60 s, 12.12 for 120 s (1.19 of it the weights; an RTX PRO
-# 6000, 2026-12-30), and nothing bounds an utterance's length (a sentence with no pause in one shot). A longer clip is
-# scored in equal windows of at most this and its outputs are their mean (windows()); the bake-off's clips, and every
-# utterance of the 45 minute video the measurement was made beside (6.8 s the longest), are one pass, as before.
-MAX_SAMPLES = 30 * RATE
+# The longest clip in one pass, 10 s; a longer clip is scored in equal windows of at most this and its outputs are their
+# mean (windows()). Two reasons.
+# Memory: WavLM attends over all of a clip, so a pass's memory grows with the square of its length: on CUDA 1.44 GB
+# for 10 s, 1.93 for 30 s, 3.98 for 60 s, 12.12 for 120 s (1.19 of it the weights; an RTX PRO 6000, 2026-12-30), and
+# nothing bounds an utterance's length (a sentence with no pause in one shot).
+# The values: the model's outputs rise with the clip's length. Utterances of a 45 minute drama joined end to end into
+# speech-only clips, against the mean of the same utterances scored one by one (median 1.9 s; liquidswords2,
+# 2026-12-31): a 120 s clip in one pass reads 0.30 / 0.27 / 0.17 higher (arousal / dominance / valence, 15 clips, where
+# clips differ from each other by 0.12 / 0.10 / 0.05), in 60 s windows 0.21 / 0.19 / 0.14, 30 s 0.17 / 0.17 / 0.12,
+# 20 s 0.14 / 0.14 / 0.10, 10 s 0.11 / 0.11 / 0.07, 5 s 0.07 / 0.08 / 0.05; the same at 45, 60 and 90 s, and the clips'
+# order is kept throughout (r 0.96 or more from 30 s down). So a long utterance is scored at a length like those the
+# others have, not at its own. 10 s, not less: the bake-off's clips, and every utterance of that video (6.8 s the
+# longest), are one pass, as the bake-off ran them.
+MAX_SAMPLES = 10 * RATE
 PLACES = 6   # the layer's rounding, the bake-off's
 THIRD_PARTY = Path(__file__).parent / "third_party" / "odyssey"
 

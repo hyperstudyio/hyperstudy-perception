@@ -577,3 +577,40 @@ def test_a_record_naming_a_gpu_the_list_no_longer_has_still_gives_a_spec():
     assert gone not in pod_run.GPUS
     assert pod_run.spec(3600, [gone, "NVIDIA A40"])["gpus"] == ["NVIDIA A40"]
     assert pod_run.spec(3600, [gone])["gpus"] == list(pod_run.GPUS)
+
+
+def test_a_command_following_a_run_another_command_ended_does_not_import_it_again(tmp_path, runpod, capsys):
+    """`remote cancel` beside the `remote run` following the run: each found no such run in this store and each
+    inserted it (run 97080b). The follower waits for the cancel, and then finds the pod ended."""
+    import argparse
+    from perception import cli
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, [work(tmp_path, "a", sleep=30)])),
+                           "--allow-uploads", "--max-cost-usd", "5", "--detach")
+    run = of(out, "run.created")[0]["run"]
+    code, out = perception(capsys, "remote", "cancel", "runpod", run)
+    assert code == 0 and record_of(run)["pod"]["deleted"]
+    assert cli._pod_fetch(argparse.Namespace(json=True), None, run, {}) == 0   # no pod is asked: there is none
+    said = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["type"] for e in said] == ["pod_deleted"] and said[0]["deleted"]
+
+
+def test_one_command_at_a_time_imports_a_run(tmp_path, runpod):
+    import subprocess, sys, time
+    from perception import remote_run
+    held = tmp_path / "held"
+    other = subprocess.Popen([sys.executable, "-c", "import sys, time; from pathlib import Path\n"
+                              "from perception import remote_run\n"
+                              "with remote_run.importing('r1'):\n"
+                              "    Path(sys.argv[1]).write_text('x'); time.sleep(1.5); Path(sys.argv[1]).unlink()", str(held)])
+    try:
+        while not held.exists():
+            assert other.poll() is None
+            time.sleep(0.02)
+        with remote_run.importing("r2"):   # another run's import does not wait
+            assert held.exists()
+        with remote_run.importing("r1"):
+            assert not held.exists()       # waited for the other command
+            with remote_run.importing("r1"):   # held again by the command that holds it
+                pass
+    finally:
+        other.wait()
