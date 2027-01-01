@@ -174,6 +174,7 @@ class Remote:
         self.home = f"{self.root}/coordinator"
         self.ssh = host.ssh()   # every command to a host goes through it (its overrides: hosts.Host.ssh)
         self.start_sent = False   # a run's start was sent: from then on it may be running there, answered or not
+        self.said_starting = False   # this start has said it is under way (starting): it is the one to take that back
         # node folders given with --nodes, as the copy names them: only ones inside the pipeline's files are sent
         self.nodes = []
         for n in nodes or []:
@@ -437,8 +438,21 @@ def record_conflict(run: str, mine: dict) -> str | None:
     return None
 
 
-def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, str], allow_uploads: bool,
-          allow_downloads: bool, linger_s: float | None = None) -> dict:
+def start(remote: Remote, run: str, *args, **kwargs) -> dict:
+    """_start, and a start that stops before anything of it reached the host's coordinator (the host out of reach, its
+    copy or the video not sent) leaves the run as it was for `continue` here (starting: review of #67)."""
+    try:
+        return _start(remote, run, *args, **kwargs)
+    except BaseException:
+        # only what this start said itself: one that stopped before saying so (a record that is another graph's, a
+        # token's account not found) leaves the record as an earlier start left it (review of #67)
+        if remote.said_starting and not remote.start_sent:
+            not_started(run)
+        raise
+
+
+def _start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, str], allow_uploads: bool,
+           allow_downloads: bool, linger_s: float | None = None) -> dict:
     """Send what the run needs (module docstring, steps 1-4) and start it there: the host's answer. `linger_s`: the
     host is a pod made for the run, removed this long after the run ends (pod_run.py)."""
     declared = {s for n in graph.nodes.values() for s in (*n.manifest.secrets, *n.manifest.download_secrets)}
@@ -456,6 +470,8 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
     if "host" not in had:   # never started (a record of only its pod: one made for it a moment ago, pod_run.launch)
         record(run).parent.mkdir(parents=True, exist_ok=True)
         record(run).write_text(json.dumps({**had, **mine}))
+    starting(run)
+    remote.said_starting = True
     remote.copy, remote.interpreter   # the copy and its environment before the video: a host that cannot run it gets no clip
     had = json.loads(record(run).read_text())
     if "copy" not in had:   # the copy it started with: status, attach and fetch call it (Remote.use_copy_of)
@@ -478,7 +494,9 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
     had = json.loads(record(run).read_text())
     # from here the run may be going there, answered or not (a pod's --run-id: review of #53); not answered yet, as a
     # resume's start may find the run gone from there and make it again (review of #55)
-    record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k != "start_answered"}, "start_sent": True}))
+    # (started_before: sent, this start is no longer one to take back)
+    record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k not in ("start_answered", "started_before")},
+                                       "start_sent": True}))
     got = remote.call("start", data=data)
     had = json.loads(record(run).read_text())
     if not had.get("start_answered"):   # the run is there from now: one it then has no longer was lost (review of #55)
@@ -654,10 +672,60 @@ def checked(dump: dict, run: str, graph: Graph) -> dict:
     if len(kept) > MOST_KEPT:
         raise RemoteError(f"the host names {len(kept)} kept replies, more than a run's steps make")
     run_row = {f: _number(r.get(f), f, none=f == "finished_at") for f in ("created_at", "finished_at", "max_cost_usd", "spent_usd")}
+    # what it says it spent counts against the run's cap when the run is carried on here: never less than nothing
+    if not (0 <= run_row["spent_usd"] < float("inf")):
+        raise RemoteError("the host's spent_usd is not an amount spent")
     return {"run": {**run_row, "status": r["status"]}, "tasks": tasks, "logs": logs, "events": events, "kept": kept}
 
 
 _importing: set[str] = set()   # the runs this process holds `importing` for
+
+
+def started_since_import(run: str) -> str | None:
+    """The host a run was started on (or resumed: `remote run HOST GRAPH --run-id RUN`) since this store last imported
+    it, if it was: what this store has of the run is then from before that start, and says nothing of whether it is
+    going there now. None for a run of this machine's own, and for one imported since its last start."""
+    try:
+        had = json.loads(record(run).read_text())
+    except (OSError, ValueError):
+        return None
+    if "started_since_import" in had:
+        since = had["started_since_import"]
+    else:
+        # a record from before this was kept: a run whose start was sent may have been started again since its last
+        # import, unless it has nowhere to run (its pod deleted). One fetch settles it (an import writes the answer)
+        since = bool(had.get("start_sent")) and not (had.get("pod") or {}).get("deleted")
+    return str(had.get("host") or "its host") if since else None
+
+
+def starting(run: str) -> None:
+    """A start of RUN on its host is under way, from before anything of it is sent (the copy, the video: minutes) until
+    the next import of the run: `continue` here is refused meanwhile (started_since_import). And a run carried on here
+    is not started there. Each is decided holding the run's import lock, as `continue` decides (cli.cmd_continue), so
+    of a start and a continue asked at once one finds the other (review of #67)."""
+    with importing(run):
+        here = Store(home()).db.execute("SELECT continued_here FROM runs WHERE id=?", (run,)).fetchone()
+        if here and here["continued_here"]:
+            raise RemoteError(f"run {run} was carried on on this machine (perception continue): it is no longer its host's to resume")
+        had = json.loads(record(run).read_text())
+        # (what it said before: a start that sends nothing puts it back, not_started)
+        record(run).write_text(json.dumps({**had, "started_since_import": True,
+                                           "started_before": had.get("started_since_import")}))
+
+
+def not_started(run: str) -> None:
+    """The start under way sent nothing to the host's coordinator: the run stands there as it stood, and the record
+    says of it what it said before (starting)."""
+    with importing(run):
+        try:
+            had = json.loads(record(run).read_text())
+        except (OSError, ValueError):
+            return
+        if "started_before" not in had:
+            return
+        before = had.pop("started_before")
+        had.pop("started_since_import", None)
+        record(run).write_text(json.dumps({**had, **({} if before is None else {"started_since_import": before})}))
 
 
 @contextlib.contextmanager
@@ -918,12 +986,21 @@ def import_run(store: Store, host: Host, run_id: str, graph: Graph, mine: dict, 
                                  for n in dump["tasks"]) if t is not None and local and last.get(n) != t["attempt"]}
     imported_attempts = dict(last)
     with store.tx() as db:
+        # a run carried on here (`continue`) is this store's own from then on: its steps not yet started still have
+        # the attempt an import gave them, and a fetch of the run as it ended on the host would end them, and the run,
+        # again (review of #67). Read in the transaction that writes: a continue beside this is before it or after.
+        # (The run's own column, which only `continue` here sets: never an event, which a host's run brings its own of)
+        own = bool(local and db.execute("SELECT continued_here FROM runs WHERE id=?", (run_id,)).fetchone()["continued_here"])
+        if own:
+            rerun_here = set(dump["tasks"])
         if not local:
             db.execute("INSERT INTO runs (id, pipeline, graph, graph_path, inputs, status, created_at, finished_at, max_cost_usd, spent_usd, allow_uploads) "
                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (run_id, graph.spec.pipeline, dumps(mine["graph_doc"]), mine.get("graph") or None,
                         dumps({k: a.to_json() for k, a in sources.items()}), r["status"], r["created_at"], r["finished_at"],
-                        r["max_cost_usd"], r["spent_usd"], 1))
+                        # the cap this machine gave the run (its record's graph), never the host's word for it: the
+                        # run carried on here (continue, rerun) spends under it
+                        graph.spec.policy.max_cost_usd, r["spent_usd"], 1))
         elif not rerun_here:
             db.execute("UPDATE runs SET status=?, finished_at=?, spent_usd=? WHERE id=?", (r["status"], r["finished_at"], r["spent_usd"], run_id))
         for node_id, t in dump["tasks"].items():
@@ -974,7 +1051,9 @@ def import_run(store: Store, host: Host, run_id: str, graph: Graph, mine: dict, 
             db.execute("INSERT OR IGNORE INTO artifacts VALUES (?,?,?,?,?)", (a.hash, a.shape, a.type, size, time.time()))
         after = mine.get("imported_events", 0)
         for e in dump["events"]:
-            if e["id"] > after:
+            # (nor its events, once the run is this store's own: what the host did with it since is another
+            # execution's, and a `continue` still following the run here would say it as this one's)
+            if e["id"] > after and not own:
                 db.execute("INSERT INTO events (run_id, node_id, at, kind, message) VALUES (?,?,?,?,?)",
                            (run_id, e["node_id"], e["at"], e["kind"], e["message"]))
                 after = e["id"]
@@ -985,7 +1064,8 @@ def import_run(store: Store, host: Host, run_id: str, graph: Graph, mine: dict, 
     # the record as it was written at the start (its graph as started: what a later start is compared with), and how far
     # imports have gone
     kept_record = json.loads(record(run_id).read_text())
-    record(run_id).write_text(json.dumps({**kept_record, "imported_events": after, "imported_attempts": imported_attempts}))
+    record(run_id).write_text(json.dumps({**kept_record, "imported_events": after, "imported_attempts": imported_attempts,
+                                          "started_since_import": False}))
     return {"tasks": tasks_in, "tasks_kept": len(rerun_here), "cache_added": added, "cache_kept": kept,
             "cache_refused": refused, "objects": brought}
 

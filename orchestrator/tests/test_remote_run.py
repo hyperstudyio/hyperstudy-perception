@@ -207,9 +207,13 @@ def test_the_replies_a_runs_steps_kept_there_come_back_with_it_even_when_it_fail
     for elsewhere in (root / "kept" / run_id / "nobody", root / "kept" / "another-run" / "b"):
         elsewhere.mkdir(parents=True)
         (elsewhere / paid).write_text('{"reply":1}')
+    # the host's word for the run's cap is not taken: carried on here, the run spends under the cap it was given here
+    given = Store(root).db.execute("SELECT max_cost_usd FROM runs WHERE id=?", (run_id,)).fetchone()[0]
+    Store(root).db.execute("UPDATE runs SET max_cost_usd=9999 WHERE id=?", (run_id,))
     code, out = perception(capsys, "remote", "fetch", "lab", run_id)
     assert not of(out, "error"), out
     mac = tmp_path / "mac"
+    assert Store(mac).db.execute("SELECT max_cost_usd FROM runs WHERE id=?", (run_id,)).fetchone()[0] == given != 9999
     assert not (mac / "kept").exists()
     assert sorted(p.relative_to(mac / "kept-from").as_posix() for p in (mac / "kept-from").rglob("*") if not p.is_dir()) == \
         [f"lab/{run_id}/b/{paid}"]
@@ -261,6 +265,9 @@ def test_a_kept_reply_the_host_names_anywhere_but_its_runs_folder_is_refused():
             "tasks": [{"node_id": "a", "attempt": 1, "state": "failed", "cost_usd": 0.0, "gpu_vram_gb": 0.0}]}
     assert remote_run.checked({**dump, "kept": [f"kept/r/a/{hex64}.json"]}, "r", graph)["kept"] == [f"kept/r/a/{hex64}.json"]
     assert remote_run.checked(dump, "r", graph)["kept"] == []   # a host whose pipeline keeps none
+    for spent in (-5.0, float("inf"), float("nan")):   # what it spent counts against the cap when carried on here
+        with pytest.raises(remote_run.RemoteError, match="spent_usd"):
+            remote_run.checked({**dump, "run": {**dump["run"], "spent_usd": spent}}, "r", graph)
     for bad in (f"kept/other/a/{hex64}.json", f"kept/r/b/{hex64}.json", f"kept/r/a/../a/{hex64}.json", "kept/r/a/notes.json",
                 f"objects/{hex64}.json", f"/etc/{hex64}.json", 7):
         with pytest.raises(remote_run.RemoteError, match="kept reply"):
@@ -1263,6 +1270,143 @@ def test_a_refused_import_leaves_this_store_as_it_was(tmp_path, lab, capsys):
     code, out = perception(capsys, "remote", "fetch", "lab", run_id)
     assert code == 1 and "inputs here" in of(out, "error")[0]["problems"][0], out
     assert sorted(p for p in (tmp_path / "mac" / "objects").rglob("*")) == before
+
+
+def test_a_run_carried_on_here_is_left_as_it_is_by_a_later_fetch(tmp_path, lab, capsys):
+    """Review of #67: `continue` leaves the steps not yet started with the attempt an import gave them, so a second
+    fetch of the run as it ended on the host ended them again (and the run with them, its spend the host's)."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail="input", fail_until=1),
+                                  work("c", "$nodes.b.out", record_dir=rec)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert not of(out, "error"), out
+    store = Store(tmp_path / "mac")
+    coord = Coordinator(store, Registry.load(NODES), [SelfBackend()])
+    assert coord.carry_on(run) == ["b", "c"]
+    store.db.execute("UPDATE runs SET spent_usd=1.5 WHERE id=?", (run,))      # what it has spent here since
+    store.db.commit()
+    look = lambda: ({t["node_id"]: t["state"] for t in store.db.execute("SELECT node_id, state FROM tasks WHERE run_id=?", (run,))},
+                    tuple(store.db.execute("SELECT status, spent_usd FROM runs WHERE id=?", (run,)).fetchone()))
+    before = look()
+    assert before == ({"a": "succeeded", "b": "pending", "c": "pending"}, ("running", 1.5))
+    continued = store.events(run)[-1]["id"]
+    there = Store(host_root(lab) / "coordinator")                            # and what the host says of it since
+    there.db.execute("INSERT INTO events (run_id, node_id, at, kind, message) VALUES (?,?,?,?,?)", (run, None, time.time(), "run.failed", "there"))
+    there.db.commit()
+    code, out = perception(capsys, "remote", "fetch", "lab", run)            # the app's listing, or the user, again
+    assert not of(out, "error"), out
+    assert look() == before
+    assert [e["kind"] for e in store.events(run) if e["id"] > continued] == ["run.imported"]   # this store's own word
+    # nor is it the host's to resume: it would spend there too, under the whole cap, and nothing of it be imported
+    sent = len(starts(tmp_path))
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads", "--run-id", run)
+    assert code == 1 and "carried on on this machine" in str(of(out, "error")[0]["problems"]) and len(starts(tmp_path)) == sent, out
+    assert look() == before
+    assert asyncio.run(coord.run(run)) == "succeeded"
+
+
+def test_a_run_started_again_on_its_host_is_not_carried_on_here_until_it_is_fetched(tmp_path, lab, capsys):
+    """Review of #67: `continue` went by how the run stood here, which is how it stood at the last fetch. Resumed on
+    its host since, it ran in both places."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail="input", fail_until=2)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert not of(out, "error"), out
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads", "--run-id", run)   # resumed there: fails again
+    assert of(out, "run.finished")[-1]["status"] == "failed", out
+    ran = len(executions(Path(rec), "b"))
+    for more in ([], ["--dry-run"]):
+        code, out = perception(capsys, "continue", run, *more)
+        assert code == 1 and "since it was last fetched" in str(of(out, "error")[0]["problems"]), out
+    assert len(executions(Path(rec), "b")) == ran
+    assert Store(tmp_path / "mac").db.execute("SELECT status, continued_here FROM runs WHERE id=?", (run,)).fetchone()[:] == ("failed", 0)
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    code, out = perception(capsys, "continue", run)           # fetched: carried on here (where b runs once more)
+    assert of(out, "run.finished") and len(executions(Path(rec), "b")) == ran + 1, out
+
+
+def test_a_start_under_way_and_a_continue_here_find_each_other(tmp_path, lab, capsys):
+    """Review of #67: the start said so only once its copy and video were there (minutes), and a continue here in
+    that time went ahead beside it. Now it says so before anything is sent, holding the lock the continue holds."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec, fail="input", fail_until=1)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert remote_run.started_since_import(run) is None
+    remote_run.starting(run)                                   # as a start does first
+    assert remote_run.started_since_import(run) == "lab"
+    code, out = perception(capsys, "continue", run)
+    assert code == 1 and "since it was last fetched" in str(of(out, "error")[0]["problems"]), out
+    # a start that sent nothing (the host out of reach) leaves it as it was: fetched, and to be carried on here
+    remote_run.not_started(run)
+    assert remote_run.started_since_import(run) is None and "started_before" not in json.loads(remote_run.record(run).read_text())
+    hosts = tmp_path / "mac" / "hosts.json"
+    kept = hosts.read_text() if hosts.exists() else None
+    real = remote_run.Remote.copy
+    try:
+        remote_run.Remote.copy = property(lambda self: (_ for _ in ()).throw(remote_run.RemoteError("lab cannot be reached")))
+        code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads", "--run-id", run)
+    finally:
+        remote_run.Remote.copy = real
+    assert code == 1 and remote_run.started_since_import(run) is None, out
+    # a start that stops before it says it is under way takes nothing back: the run, started there since (and its
+    # start sent), is still not carried on here
+    remote_run.starting(run)
+    path = remote_run.record(run)
+    sent = {k: v for k, v in json.loads(path.read_text()).items() if k != "started_before"}
+    path.write_text(json.dumps({**sent, "started_before": False}))          # (as a start from before this fix left it)
+    other = graph_file(tmp_path, [work("a", record_dir=rec, add=5)])        # another graph under its id: refused first
+    code, out = perception(capsys, "remote", "run", "lab", str(other), "--allow-uploads", "--run-id", run)
+    assert code == 1 and remote_run.started_since_import(run) == "lab", out
+    remote_run.not_started(run)
+    # one that was sent and never fetched, on a host gone for good: said so, it is carried on as it is here
+    remote_run.starting(run)
+    code, out = perception(capsys, "continue", run, "--not-fetched", "--dry-run")
+    assert of(out, "plan") and not of(out, "error"), out
+    remote_run.not_started(run)
+    remote_run.starting(run)
+    # a record from before this was kept says nothing: a run that may be going there is fetched first, and one with
+    # nowhere to run (its pod deleted) is not held up
+    path = remote_run.record(run)
+    had = {k: v for k, v in json.loads(path.read_text()).items() if k != "started_since_import"}
+    path.write_text(json.dumps(had))
+    assert remote_run.started_since_import(run) == "lab"
+    path.write_text(json.dumps({**had, "pod": {"deleted": True}}))
+    assert remote_run.started_since_import(run) is None
+    path.write_text(json.dumps({**had, "started_since_import": False}))
+    # and the other way: carried on here, a start of it there stops before anything is sent
+    Store(tmp_path / "mac").db.execute("UPDATE runs SET continued_here=1 WHERE id=?", (run,)).connection.commit()
+    with pytest.raises(remote_run.RemoteError, match="carried on on this machine"):
+        remote_run.starting(run)
+    assert remote_run.started_since_import(run) is None
+
+
+def test_a_hosts_events_do_not_make_a_run_this_stores_own(tmp_path, lab, capsys):
+    """Security review of #67: what says a run was carried on here is the run's own column, which only `continue`
+    here sets. A host's events come with its run: one named as this store's own event would have had every later
+    fetch leave the run as it was."""
+    graph = graph_file(tmp_path, [work("a", record_dir=str(tmp_path / "rec"), fail="input", fail_until=1)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    there = Store(host_root(lab) / "coordinator")
+    there.db.execute("INSERT INTO events (run_id, node_id, at, kind, message) VALUES (?,?,?,?,?)", (run, None, time.time(), "run.continued", "a"))
+    there.db.commit()
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert not of(out, "error"), out
+    mac = Store(tmp_path / "mac")
+    assert "run.continued" in [e["kind"] for e in mac.events(run)]           # the host's word, imported as its events are
+    assert mac.db.execute("SELECT continued_here FROM runs WHERE id=?", (run,)).fetchone()[0] == 0
+    there.db.execute("UPDATE runs SET spent_usd=2.0 WHERE id=?", (run,))      # what a later fetch would bring
+    there.db.commit()
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert not of(out, "error"), out
+    assert mac.db.execute("SELECT spent_usd FROM runs WHERE id=?", (run,)).fetchone()[0] == 2.0   # not left as it was
 
 
 def test_a_run_is_fetched_again_to_its_default_folder(tmp_path, lab, capsys):

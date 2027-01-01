@@ -394,6 +394,116 @@ def cmd_resume(args):
     return _run(coord, args.run_id, args.json, after=last_event(coord.store, args.run_id))
 
 
+def _pod_not_deleted(run_id: str) -> str | None:
+    """Why a run is not carried on yet, if it has a pod that is not deleted: the pod is billed until it is, against a
+    reservation that is part of the run's cap, and only once it is deleted and charged is what the run has left known
+    (_pod_reservation_released). `remote cancel runpod RUN` brings the run here and deletes it (review of #67)."""
+    from . import remote_run
+    try:
+        pod = json.loads(remote_run.record(run_id).read_text()).get("pod") or {}
+    except (OSError, ValueError):
+        return None
+    if not pod or pod.get("deleted"):
+        return None
+    return (f"run {run_id}'s pod is not deleted yet (it is billed until it is): perception remote cancel runpod {run_id} "
+            "deletes it, then continue the run")
+
+
+def _pod_reservation_released(store: Store, run_id: str) -> None:
+    """A run carried on after its pod was deleted no longer holds what the pod's reservation did not cost. While the
+    pod existed the run's cap was what its API steps may spend and the pod's reservation (_pod_plan); carried on with
+    that cap, its API steps could spend the unused reservation too. From here its cap is what its API steps were given
+    (the cap its coordinator on the pod had: the record's graph) and what the pod did cost, so what it has left is
+    what its API steps had left. Never raised by this, and only for a pod deleted and charged."""
+    from . import remote_run
+    try:
+        had = json.loads(remote_run.record(run_id).read_text())
+    except (OSError, ValueError):
+        return
+    pod = had.get("pod") or {}
+    api = ((had.get("graph_doc") or {}).get("policy") or {}).get("max_cost_usd")
+    cost = pod.get("charged_usd")
+    if not pod.get("deleted") or type(api) not in (int, float) or type(cost) not in (int, float):
+        return
+    cap = round(api + cost, 4)
+    with store.tx() as db:
+        db.execute("UPDATE runs SET max_cost_usd=? WHERE id=? AND max_cost_usd>?", (cap, run_id, cap))
+
+
+def cmd_continue(args):
+    """A run that failed or was canceled, carried on here: the steps that finished keep their results, the rest run."""
+    coord = coordinator(args)
+    if not known_run(args, coord.store):
+        return 1
+    # a run from a host, started there again since it was last fetched: how it stands here is from before that start.
+    # Carried on here it could run in both places, each under the whole cap, and nothing made there since would ever
+    # be imported (review of #67; the other order is refused by `remote run`)
+    from . import remote_run
+    if (there := remote_run.started_since_import(args.run_id)) and not args.not_fetched:
+        why = (f"run {args.run_id} was started on {there} since it was last fetched: "
+               f"perception remote fetch {there} {args.run_id}, then continue it (if {there} is gone for good: "
+               f"perception continue {args.run_id} --not-fetched)")
+        if args.json:
+            emit("error", problems=[why])
+        else:
+            print(f"perception continue: {why}", file=sys.stderr)
+        return 1
+    if why := _pod_not_deleted(args.run_id):
+        if args.json:
+            emit("error", problems=[why])
+        else:
+            print(f"perception continue: {why}", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        # what carrying it on would run, and nothing done: the plan of the run's own graph, as this store has it (not
+        # of a graph file, which may have changed since), each step the run finished marked `done`. The app holds the
+        # steps left to what they were turned on to send before it continues the run
+        try:
+            graph = coord.graph_of(args.run_id)
+        except GraphError as e:
+            return graph_error(args, e)
+        # planned with the leave to send data the run has (or would be given by this command)
+        allowed = bool(coord.store.db.execute("SELECT allow_uploads FROM runs WHERE id=?", (args.run_id,)).fetchone()["allow_uploads"])
+        p = make_plan(coord, graph, allow_downloads=True, allow_uploads=allowed or args.allow_uploads)
+        done = {t["node_id"] for t in coord.store.db.execute(
+            "SELECT node_id FROM tasks WHERE run_id=? AND state IN ('succeeded','cached')", (args.run_id,))}
+        status = coord.store.db.execute("SELECT status FROM runs WHERE id=?", (args.run_id,)).fetchone()["status"]
+        doc = plan_json(p)
+        for n in doc["nodes"]:
+            n["done"] = n["id"] in done
+        # it would go on here: a run that stopped short, each step left with a place to run, the keys it needs, and
+        # leave to send what it sends (Plan.ok, of the steps left)
+        doc["ok"] = status in ("failed", "canceled") and all(
+            n.where and not n.missing_secrets and (p.allow_uploads or n.cached or not n.upload_to) for n in p.nodes if n.id not in done)
+        if args.json:
+            emit("plan", **doc, run=args.run_id, status=status)
+        else:
+            print(p.render(explain=False))
+            print(f"run {args.run_id} ({status}): done {', '.join(sorted(done)) or 'nothing'}")
+        return 0 if doc["ok"] else 1
+    after = last_event(coord.store, args.run_id)
+    from .scheduler import LeaseHeld
+    try:
+        # holding the run's import lock, as a start of it on its host does to say it is starting (remote_run.starting):
+        # of the two asked at once, one finds the other
+        with remote_run.importing(args.run_id):
+            if (there := remote_run.started_since_import(args.run_id)) and not args.not_fetched:
+                raise ValueError(f"run {args.run_id} is being started on {there}")
+            coord.carry_on(args.run_id)
+            _pod_reservation_released(coord.store, args.run_id)
+        if args.allow_uploads:   # only for a run this carries on: one refused (still running elsewhere) is as it was
+            coord.allow_uploads(args.run_id)
+    except GraphError as e:   # a step's node is gone or changed since: the run's graph no longer compiles here
+        return graph_error(args, e)
+    except (ValueError, LeaseHeld) as e:
+        if args.json:
+            emit("error", problems=[str(e)])
+        else:
+            print(f"perception continue: {e}", file=sys.stderr)
+        return 1
+    return _run(coord, args.run_id, args.json, after=after)
+
+
 def cmd_rerun(args):
     coord = coordinator(args)
     if args.allow_uploads:
@@ -904,7 +1014,12 @@ def cmd_remote(args):
                                    f"runpod {run_id}` deletes it")
                 rp["pod"], doc = _pod_plan(args, graph, doc, rp)
                 secrets = {k: v for k, v in secrets.items() if k not in pod_run.NEVER_SENT}
-            if Store(home()).db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone() and not remote_run.record(run_id).exists():
+            here = Store(home()).db.execute("SELECT continued_here FROM runs WHERE id=?", (run_id,)).fetchone()
+            if here and here["continued_here"]:
+                # carried on here (`continue`): this store's own from then on. Resumed on its host as well it would
+                # spend in two places, each under the whole cap, and nothing made there would be imported (review of #67)
+                return problem(f"run {run_id} was carried on on this machine (perception continue): it is no longer {host.name}'s to resume")
+            if here and not remote_run.record(run_id).exists():
                 # one of this store's own runs (review of #46): it would run there, spend, and never be imported
                 return problem(f"run {run_id} is a run of this machine's, not one it started on a host" if args.run_id
                                else f"run {run_id} exists here already: try again")
@@ -1391,6 +1506,14 @@ def main(argv: list[str] | None = None) -> int:
     lg.add_argument("--follow", action="store_true")
     lg.add_argument("--node")
     lg.set_defaults(fn=cmd_logs)
+    co = sub.add_parser("continue", help="carry on a run that failed or was canceled: finished steps keep their results")
+    co.add_argument("run_id")
+    co.add_argument("--allow-uploads", action="store_true", help="let the run's nodes send data off this machine from now on")
+    co.add_argument("--dry-run", action="store_true", help="print the plan of the run's graph, its finished steps marked done, and do nothing")
+    co.add_argument("--not-fetched", action="store_true",
+                    help="carry it on as this store has it, though it was started on its host since it was last fetched: for a host "
+                         "that is gone for good (a run still going there would go on beside this one, under the same cap)")
+    co.set_defaults(fn=cmd_continue)
     rr = sub.add_parser("rerun")
     rr.add_argument("run_id")
     rr.add_argument("--from", dest="from_node", required=True)

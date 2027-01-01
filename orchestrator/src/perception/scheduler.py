@@ -193,6 +193,45 @@ class Coordinator:
         graph.source = Path(row["graph_path"]) if row["graph_path"] else None
         return graph
 
+    def carry_on(self, run_id: str) -> list[str]:
+        """A run that failed or was canceled, set to go on from where it stopped: every step that did not finish is
+        pending again (one that failed, one canceled, one that never started), and every step that finished keeps its
+        result, wherever it ran (a run imported from a host or a pod is carried on here from the host's results). The
+        run keeps its cap and what it has spent. Returns the steps set to run; ValueError for a run that has not
+        stopped short."""
+        if self.store.db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone() is None:
+            raise KeyError(f"no run {run_id}")
+        self.graph_of(run_id)   # its graph still compiles here (a GraphError says why not)
+        # decided and done in one transaction (review of #67): of two asked at once, one finds the run running and is
+        # refused; and never while a coordinator still holds a task of the run (one that has not yet seen the run was
+        # canceled would go on beside the one this starts: LeaseHeld, as a resume is refused)
+        with self.store.tx() as db:
+            held = db.execute("SELECT node_id, lease_expires FROM tasks WHERE run_id=? AND lease_owner IS NOT NULL AND lease_owner!=? "
+                              "AND lease_expires > ? ORDER BY lease_expires DESC", (run_id, self.owner, time.time())).fetchall()
+            if held:
+                raise LeaseHeld(f"run {run_id} is still held by the process that was running it (its lease on "
+                                f"{held[0]['node_id']} runs {held[0]['lease_expires'] - time.time():.0f} s more): try again then")
+            # nor while its loop is still going with nothing of the run held at the moment (steps waiting to be tried
+            # again, or for GPU memory): a cancel does not wait for the loop to see it (review of #67)
+            loop = db.execute("SELECT coordinator, coordinator_expires FROM runs WHERE id=?", (run_id,)).fetchone()
+            if loop["coordinator"] not in (None, self.owner) and (loop["coordinator_expires"] or 0) > time.time():
+                raise LeaseHeld(f"run {run_id} is still held by the process that was running it (for "
+                                f"{loop['coordinator_expires'] - time.time():.0f} s more, unless it ends sooner): try again then")
+            # (continued_here: from here the run is this store's own, whatever a host it came from says of it:
+            # remote_run.import_run leaves it as it is)
+            if db.execute("UPDATE runs SET status='running', finished_at=NULL, continued_here=1 WHERE id=? AND status IN ('failed','canceled')",
+                          (run_id,)).rowcount == 0:
+                status = db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()["status"]
+                raise ValueError(f"run {run_id} {'is still running' if status == 'running' else 'finished'}: nothing to continue")
+            left = [t["node_id"] for t in db.execute(
+                "SELECT node_id FROM tasks WHERE run_id=? AND state NOT IN ('succeeded','cached') ORDER BY node_id", (run_id,))]
+            db.execute("""UPDATE tasks SET state='pending', first_attempt=attempt+1, cache_key=NULL, runner=NULL, lease_owner=NULL,
+                          lease_expires=NULL, handle=NULL, not_before=NULL, started_at=NULL, finished_at=NULL,
+                          error_code=NULL, error=NULL, cost_usd=0, usage=NULL, outputs=NULL, skip_cache=0
+                          WHERE run_id=? AND state NOT IN ('succeeded','cached')""", (run_id,))
+            self.store.event(run_id, None, "run.continued", ", ".join(left))
+        return left
+
     def rerun(self, run_id: str, from_node: str, use_cache: bool = True):
         """Reset `from_node` and everything downstream of it. Without the cache (`use_cache=False`) only `from_node`
         is forced to run: downstream nodes run again only if its new outputs differ, and otherwise come from the
@@ -246,8 +285,17 @@ class Coordinator:
     # --- the loop -------------------------------------------------------------------------------------------
 
     async def run(self, run_id: str) -> str:
+        """Run RUN to its end. While this loop goes the run says it is this coordinator's (runs.coordinator, renewed
+        with its tasks' leases), and no longer once it has ended, however it ended."""
         graph = self.graph_of(run_id)
         self._recover(run_id, graph)
+        try:
+            return await self._loop(run_id, graph)
+        finally:
+            self.store.db.execute("UPDATE runs SET coordinator=NULL, coordinator_expires=NULL WHERE id=? AND coordinator=?",
+                                  (run_id, self.owner))
+
+    async def _loop(self, run_id: str, graph: Graph) -> str:
         last_heartbeat = 0.0
         while True:
             if self._canceled(run_id):
@@ -266,6 +314,8 @@ class Coordinator:
             if time.time() - last_heartbeat > self.lease_s / 3:
                 self.store.db.execute("UPDATE tasks SET lease_expires=? WHERE run_id=? AND lease_owner=? AND state='running'",
                                       (time.time() + self.lease_s, run_id, self.owner))
+                self.store.db.execute("UPDATE runs SET coordinator=?, coordinator_expires=? WHERE id=?",
+                                      (self.owner, time.time() + self.lease_s, run_id))
                 last_heartbeat = time.time()
             if all(t["state"] in TERMINAL for t in tasks.values()):
                 if self._canceled(run_id):   # canceled since the top of this pass
@@ -296,6 +346,9 @@ class Coordinator:
             self.store.db.execute("UPDATE runs SET spent_usd = spent_usd + ? WHERE id=?", (killed, run_id))
             self.store.db.execute("UPDATE tasks SET state='canceled', finished_at=COALESCE(finished_at, ?) WHERE run_id=? AND state NOT IN ('succeeded','cached','failed','canceled')",
                                   (time.time(), run_id))
+            # it holds nothing of the run from here: the run may be carried on at once (carry_on refuses while it does)
+            self.store.db.execute("UPDATE tasks SET lease_owner=NULL, lease_expires=NULL WHERE run_id=? AND lease_owner=?",
+                                  (run_id, self.owner))
         return "canceled"
 
     def _tasks(self, run_id: str) -> dict[str, dict]:
