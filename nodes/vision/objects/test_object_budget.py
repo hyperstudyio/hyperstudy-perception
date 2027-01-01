@@ -11,8 +11,8 @@ import pytest
 
 from budget import GB, segment_bytes, shot_frame_count, too_long
 from conftest import level
-from haiku import (MAX_OBJECTS, NAME_TOKENS, NAMES_A_CALL, NAMES_INSTRUCTIONS, Haiku, name_batches, name_classes_max_tokens,
-                   reply_json, spent)
+from haiku import (MAX_OBJECTS, PRICE_PER_MTOK, NAME_TOKENS, NAMES_A_CALL, NAMES_INSTRUCTIONS, Haiku, name_batches, name_classes_max_tokens,
+                   reply_json)
 from perception_node import NodeError
 from shot_frames import shot_frames
 
@@ -57,9 +57,11 @@ def test_the_steps_estimates_reserve_what_the_name_calls_can_cost():
     import re
     from pathlib import Path
     manifest = (Path(__file__).resolve().parents[2] / "vlm" / "shot-captions-objects" / "manifest.yaml").read_text()
-    a_shot = spent(0, MAX_OBJECTS * NAME_TOKENS)
+    # a shot's names at most and its share of each call's first 4000 tokens, unrounded (review of #65: spent rounds
+    # to 4 places, which the share alone is under)
+    a_shot = (MAX_OBJECTS * NAME_TOKENS + 4000 * MAX_OBJECTS / NAMES_A_CALL) * PRICE_PER_MTOK[1] / 1e6
     captions = float(re.search(r"^cost: \{usd: \{claude-haiku-5-5: ([0-9.]+),", manifest, re.M).group(1))
-    assert 0.003 + a_shot + spent(0, 4000 * MAX_OBJECTS // NAMES_A_CALL) <= captions
+    assert 0.003 + a_shot <= captions
     assert name_classes_max_tokens(NAMES_A_CALL) >= 2 * 19127   # twice what a call of 400 names was measured to take
 
 
