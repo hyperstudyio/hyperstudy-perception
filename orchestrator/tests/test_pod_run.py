@@ -592,6 +592,9 @@ def test_a_command_following_a_run_another_command_ended_does_not_import_it_agai
     assert cli._pod_fetch(argparse.Namespace(json=True), None, run, {}) == 0   # no pod is asked: there is none
     said = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [e["type"] for e in said] == ["pod_deleted"] and said[0]["deleted"]
+    assert said[0]["bundle"] is None   # a canceled run has none; one that succeeded is where the cancel put it
+    assert cli._pod_fetch(argparse.Namespace(json=False, output=str(tmp_path / "x")), None, run, {}) == 0
+    assert "no bundle" in capsys.readouterr().out and not (tmp_path / "x").exists()
 
 
 def test_a_cancel_that_waited_for_the_run_to_be_fetched_finds_its_pod_ended(tmp_path, runpod, capsys):

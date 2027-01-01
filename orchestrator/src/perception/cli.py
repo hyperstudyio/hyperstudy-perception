@@ -1135,10 +1135,18 @@ def _pod_fetch(args, remote, run_id: str, secrets: dict) -> int:
             if not pod.get("fetched"):   # a cancel that could not reach the pod deletes it with the run unimported
                 raise remote_run.RemoteError(f"run {run_id}'s pod was deleted by another command before the run was imported: "
                                              "its results went with it")
+            # where that command put the bundle (a cancel has no --output), not this one's --output: said, as
+            # nothing is written there (review of #64)
+            bundle = home() / "bundles" / run_id
+            bundle = str(bundle) if (bundle / "manifest.json").exists() else None
             if args.json:
-                emit("pod_deleted", run=run_id, pod=pod.get("id"), deleted=True, cost_usd=pod.get("cost_usd"), may_still_run=None)
+                emit("pod_deleted", run=run_id, pod=pod.get("id"), deleted=True, cost_usd=pod.get("cost_usd"), may_still_run=None,
+                     bundle=bundle)
             else:
-                print(f"run {run_id}: its pod was ended already, and the run imported")
+                print(f"run {run_id}: its pod was ended already, and the run imported by the command that ended it"
+                      + (f"; bundle in {bundle}" if bundle else "; no bundle (the run did not succeed)")
+                      + (f" (not {args.output}: `perception export {run_id} {args.output}` writes it there)"
+                         if bundle and getattr(args, "output", None) else ""))
             return 0
         try:
             _pod_import(args, remote, run_id)
