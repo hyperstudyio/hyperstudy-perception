@@ -1298,6 +1298,28 @@ def test_a_run_carried_on_here_is_left_as_it_is_by_a_later_fetch(tmp_path, lab, 
     assert asyncio.run(coord.run(run)) == "succeeded"
 
 
+def test_a_hosts_events_do_not_make_a_run_this_stores_own(tmp_path, lab, capsys):
+    """Security review of #67: what says a run was carried on here is the run's own column, which only `continue`
+    here sets. A host's events come with its run: one named as this store's own event would have had every later
+    fetch leave the run as it was."""
+    graph = graph_file(tmp_path, [work("a", record_dir=str(tmp_path / "rec"), fail="input", fail_until=1)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    there = Store(host_root(lab) / "coordinator")
+    there.db.execute("INSERT INTO events (run_id, node_id, at, kind, message) VALUES (?,?,?,?,?)", (run, None, time.time(), "run.continued", "a"))
+    there.db.commit()
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert not of(out, "error"), out
+    mac = Store(tmp_path / "mac")
+    assert "run.continued" in [e["kind"] for e in mac.events(run)]           # the host's word, imported as its events are
+    assert mac.db.execute("SELECT continued_here FROM runs WHERE id=?", (run,)).fetchone()[0] == 0
+    there.db.execute("UPDATE runs SET spent_usd=2.0 WHERE id=?", (run,))      # what a later fetch would bring
+    there.db.commit()
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert not of(out, "error"), out
+    assert mac.db.execute("SELECT spent_usd FROM runs WHERE id=?", (run,)).fetchone()[0] == 2.0   # not left as it was
+
+
 def test_a_run_is_fetched_again_to_its_default_folder(tmp_path, lab, capsys):
     """5: a second fetch to the default bundles/RUN always failed (the folder holds the first one's bundle), though the
     import is made to be repeated."""

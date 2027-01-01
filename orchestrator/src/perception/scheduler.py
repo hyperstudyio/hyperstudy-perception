@@ -217,7 +217,9 @@ class Coordinator:
             if loop["coordinator"] not in (None, self.owner) and (loop["coordinator_expires"] or 0) > time.time():
                 raise LeaseHeld(f"run {run_id} is still held by the process that was running it (for "
                                 f"{loop['coordinator_expires'] - time.time():.0f} s more, unless it ends sooner): try again then")
-            if db.execute("UPDATE runs SET status='running', finished_at=NULL WHERE id=? AND status IN ('failed','canceled')",
+            # (continued_here: from here the run is this store's own, whatever a host it came from says of it:
+            # remote_run.import_run leaves it as it is)
+            if db.execute("UPDATE runs SET status='running', finished_at=NULL, continued_here=1 WHERE id=? AND status IN ('failed','canceled')",
                           (run_id,)).rowcount == 0:
                 status = db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()["status"]
                 raise ValueError(f"run {run_id} {'is still running' if status == 'running' else 'finished'}: nothing to continue")
@@ -227,8 +229,6 @@ class Coordinator:
                           lease_expires=NULL, handle=NULL, not_before=NULL, started_at=NULL, finished_at=NULL,
                           error_code=NULL, error=NULL, cost_usd=0, usage=NULL, outputs=NULL, skip_cache=0
                           WHERE run_id=? AND state NOT IN ('succeeded','cached')""", (run_id,))
-            # with it, in the one transaction: from here the run is this store's own, whatever a host it came from
-            # says of it (remote_run.import_run leaves a run with this event as it is)
             self.store.event(run_id, None, "run.continued", ", ".join(left))
         return left
 

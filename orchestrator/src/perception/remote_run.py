@@ -923,8 +923,9 @@ def import_run(store: Store, host: Host, run_id: str, graph: Graph, mine: dict, 
     with store.tx() as db:
         # a run carried on here (`continue`) is this store's own from then on: its steps not yet started still have
         # the attempt an import gave them, and a fetch of the run as it ended on the host would end them, and the run,
-        # again (review of #67). Read in the transaction that writes: a continue beside this is before it or after
-        if local and db.execute("SELECT 1 FROM events WHERE run_id=? AND kind='run.continued'", (run_id,)).fetchone():
+        # again (review of #67). Read in the transaction that writes: a continue beside this is before it or after.
+        # (The run's own column, which only `continue` here sets: never an event, which a host's run brings its own of)
+        if local and db.execute("SELECT continued_here FROM runs WHERE id=?", (run_id,)).fetchone()["continued_here"]:
             rerun_here = set(dump["tasks"])
         if not local:
             db.execute("INSERT INTO runs (id, pipeline, graph, graph_path, inputs, status, created_at, finished_at, max_cost_usd, spent_usd, allow_uploads) "

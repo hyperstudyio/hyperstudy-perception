@@ -74,10 +74,13 @@ MIGRATIONS = [
     """,
     # 5: the coordinator whose loop has the run, and until when it says so (renewed as its tasks' leases are, cleared
     # when the loop ends): a run is carried on (`continue`) only once the loop that had it has ended, which a cancel
-    # does not wait for and a task's lease does not say (a loop with nothing running holds none)
+    # does not wait for and a task's lease does not say (a loop with nothing running holds none). And whether the run
+    # was carried on here: from then it is this store's own, and an import of the run as its host has it leaves it be
+    # (a column of this store's, not an event: a host's events are imported with its run)
     """
     ALTER TABLE runs ADD COLUMN coordinator TEXT;
     ALTER TABLE runs ADD COLUMN coordinator_expires REAL;
+    ALTER TABLE runs ADD COLUMN continued_here INTEGER NOT NULL DEFAULT 0;
     """,
 ]
 
