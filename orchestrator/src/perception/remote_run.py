@@ -48,6 +48,17 @@ The run's id is chosen here and said first (`run.created`), so a start whose ans
 `--run-id`: a run already being coordinated there is attached to, not started a second time, and one whose coordinator
 is gone (the host restarted) is resumed.
 
+`continue HOST RUN` starts a new run there that carries on one this store has (one that failed or was canceled, here
+or on any host or pod): the graph RUN had, with RUN's finished steps given as done (finished_steps: the same step
+reading the same things). Where a step ran does not matter to the run, as it does not to `perception continue`: a
+result is the run's, while a cache entry is a machine's. So the host makes no cache entry for a step it was given, and
+neither does the import: those steps are taken from this machine's record of what it gave (the run's record,
+`seeded`), and a host that accounts for one as anything else is refused. Each result a step still to run reads is
+sent as an input is (a folder as one, filed there under the hash the store there computes: remote_coordinator.
+seeded); the others are only named. The replies kept for the steps still to run go in the start's spec: this
+machine's own as the run's own there, those that came back from a machine under that machine's name, so a result
+made from one still says whose word it is (`usage.replies_from`) and is cached nowhere.
+
 `fetch` imports the run into this machine's store: its run,
 task and event rows and every object its results name (copied, then checked against its hash here, as the store
 publishes), and a cache row for each result whose key this machine computes itself for that step (its node's identity
@@ -123,8 +134,9 @@ def made_kinds(graph: Graph) -> dict[str, list[str]]:
     return {k: kinds[k] for k in sorted(kinds)}
 
 
-def remote_plan(host: Host, graph: Graph, doc: dict, secrets: dict[str, str], allow_uploads: bool) -> dict:
-    """What `remote run` would send HOST and why it would not start: the `remote_plan` object (docs/cli-json.md)."""
+def remote_plan(host: Host, graph: Graph, doc: dict, secrets: dict[str, str], allow_uploads: bool, done=()) -> dict:
+    """What `remote run` would send HOST and why it would not start: the `remote_plan` object (docs/cli-json.md).
+    `done`: the steps a run carried on there is given as done (`remote continue`): they do not run, so need no key."""
     policy = graph.spec.policy
     problems = []
     if policy.privacy == "local-only" or policy.placement == "local":
@@ -139,7 +151,7 @@ def remote_plan(host: Host, graph: Graph, doc: dict, secrets: dict[str, str], al
     problems += refused_places(doc)
     keys: dict[str, list[str]] = {}
     for node in graph.nodes.values():
-        for s in (*node.manifest.secrets, *node.manifest.download_secrets):
+        for s in (*node.manifest.secrets, *node.manifest.download_secrets) if node.id not in done else ():
             keys.setdefault(s, []).append(node.id)
     if keys and not host.keys:
         problems.append(f"{', '.join(sorted({n for ns in keys.values() for n in ns}))} need {', '.join(sorted(keys))}, and "
@@ -149,7 +161,8 @@ def remote_plan(host: Host, graph: Graph, doc: dict, secrets: dict[str, str], al
         problems.append(f"{', '.join(missing)} not set here (perception keys set NAME): {', '.join(sorted({n for k in missing for n in keys[k]}))} need it")
     nodes = [{"id": n.id, "uses": n.manifest.ref, "secrets": list(n.manifest.secrets),
               "download_secrets": list(n.manifest.download_secrets), "service": n.manifest.service,
-              "uploads": list(n.manifest.privacy.external_upload), "place": n.spec.place} for n in graph.nodes.values()]
+              "uploads": list(n.manifest.privacy.external_upload), "place": n.spec.place,
+              **({"done": True} if n.id in done else {})} for n in graph.nodes.values()]
     return {"host": host.name, "ok": not problems, "problems": problems, "nodes": nodes, "uploads": list(kinds),
             "upload_to": f"{host.name} (SSH)", "keys": {k: keys[k] for k in sorted(keys)}, "keys_allowed": host.keys,
             "max_cost_usd": policy.max_cost_usd}
@@ -371,12 +384,15 @@ class Remote:
         self.__dict__.pop("copy", None)
         self.__dict__.pop("interpreter", None)
 
-    def send_input(self, path: Path, sha: str, run: str, name: str):
+    def send_input(self, path: Path, sha: str, run: str, name: str, tree: bool = False):
         """A graph input as objects/<sha256>/data there, once per host, checked there against its hash and published in
         one step, read-only (remote_driver.send_inputs files a step's inputs so: the same folder serves both). Held for
         the run first, as a step's attempt holds its inputs (remote_driver.HOLD, under the objects' lock), so the host's
         retention cleanup never removes it while the run may read it: the hold names coordinator/remote/<run>/held, a
-        folder the run's coordinator removes when the run ends (remote_coordinator.release), and the hold with it."""
+        folder the run's coordinator removes when the run ends (remote_coordinator.release), and the hold with it.
+        `tree`: a folder of this store's (a result an earlier run made, given to a run carried on there), named by its
+        tree hash: the coordinator there checks it against that when it files it in its store (remote_coordinator.
+        seeded), as no one command there hashes a folder the way the store does."""
         from .remote_driver import HOLD, locked
         q = shlex.quote
         root = self.private_root
@@ -394,10 +410,14 @@ class Remote:
         incoming = f"{self.root}/objects/.incoming-{tag}"
         self.sh(f"rm -rf {q(incoming)} && mkdir -p {q(incoming)}")
         try:
-            self.rsync(str(local), f"{self.host.dest}:{incoming}/data")
-            self.sh(f"{PUBLISH}\n"
-                    f"got=$( (sha256sum {q(incoming)}/data 2>/dev/null || shasum -a 256 {q(incoming)}/data) | cut -d' ' -f1)\n"
-                    f"[ \"$got\" = {q(sha)} ] || {{ echo \"{path.name} arrived as $got, not {sha}: it changed since it was read\" >&2; exit 5; }}\n"
+            if tree:
+                self.rsync(f"{local}/", f"{self.host.dest}:{incoming}/data/", links=False)
+                verify = ""
+            else:
+                self.rsync(str(local), f"{self.host.dest}:{incoming}/data")
+                verify = (f"got=$( (sha256sum {q(incoming)}/data 2>/dev/null || shasum -a 256 {q(incoming)}/data) | cut -d' ' -f1)\n"
+                          f"[ \"$got\" = {q(sha)} ] || {{ echo \"{path.name} arrived as $got, not {sha}: it changed since it was read\" >&2; exit 5; }}\n")
+            self.sh(f"{PUBLISH}\n{verify}"
                     f"touch {q(incoming)}/.complete && publish {q(incoming)} {q(folder)} && chmod -R a-w {q(folder)}")
         finally:
             self.sh(f"[ -e {q(incoming)} ] && {{ chmod -R u+w {q(incoming)}; rm -rf {q(incoming)}; }}; true", check=False)
@@ -437,11 +457,111 @@ def record_conflict(run: str, mine: dict) -> str | None:
     return None
 
 
+def finished_steps(store: Store, run_from: str, graph: Graph, registry) -> dict[str, dict]:
+    """The steps of `graph` that a run of this store's has finished, for a run carried on elsewhere (`remote continue`):
+    node -> {outputs (this store's artifacts), task (its row)}. A step is one only if it is the same step (its node and
+    version, its settings, what it reads) reading the same things: the same graph inputs by their hashes, and steps that
+    are themselves finished ones. So a setting changed since makes that step, and every step after it, run again.
+    Where it ran does not matter: the run carried on keeps it as the run it came from had it."""
+    from .ir import GraphError
+    from .scheduler import Coordinator
+    coord = Coordinator(store, registry, [])
+    row = store.db.execute("SELECT inputs, status FROM runs WHERE id=?", (run_from,)).fetchone()
+    if row is None:
+        raise RemoteError(f"this machine's store has no run {run_from}")
+    if row["status"] == "running":
+        raise RemoteError(f"run {run_from} is still running here")
+    try:
+        was = coord.graph_of(run_from)
+    except GraphError as e:
+        raise RemoteError(f"run {run_from}'s graph no longer compiles here: {'; '.join(e.problems)}")
+    had = json.loads(row["inputs"] or "{}")
+    tasks = {t["node_id"]: dict(t) for t in store.db.execute("SELECT * FROM tasks WHERE run_id=?", (run_from,))}
+    same: dict[str, bool] = {}
+
+    def same_input(name: str) -> bool:
+        if name not in same:
+            try:
+                a = coord._graph_input(graph, name)
+            except FileNotFoundError as e:
+                raise RemoteError(str(e))
+            same[name] = isinstance(had.get(name), dict) and (had[name].get("hash"), had[name].get("type")) == (a.hash, a.type)
+        return same[name]
+
+    out: dict[str, dict] = {}
+    for node_id, node in graph.nodes.items():   # in order: a step's inputs are its upstream's, decided first
+        t, old = tasks.get(node_id), was.nodes.get(node_id)
+        if t is None or old is None or t["state"] not in ("succeeded", "cached"):
+            continue
+        reads = {k: (r.node, r.name) for k, r in node.inputs.items()}
+        if (old.manifest.ref, old.config, {k: (r.node, r.name) for k, r in old.inputs.items()}) != (node.manifest.ref, node.config, reads):
+            continue
+        if not all(same_input(name) if src is None else src in out for src, name in reads.values()):
+            continue
+        try:
+            outs = {k: Artifact.from_json(v) for k, v in json.loads(t["outputs"] or "{}").items()}
+        except (ValueError, KeyError, TypeError):
+            continue
+        if {k: a.type for k, a in outs.items()} != dict(node.manifest.outputs) or not all(store.has(a) for a in outs.values()):
+            continue
+        out[node_id] = {"outputs": outs, "task": t}
+    return out
+
+
+def kept_replies_of(store: Store, run: str, nodes) -> tuple[dict, dict]:
+    """The replies kept for these steps of a run of this store's (perception_node.keep): those its own attempts paid for
+    (node -> name -> text), and those that came back with it from the machines it ran on (machine -> node -> name ->
+    text), which stay those machines' word wherever they go next."""
+    def of(folder: Path) -> dict[str, str]:
+        found = {}
+        if folder.is_dir() and not folder.is_symlink():
+            for f in sorted(folder.glob("*.json")):
+                if KEPT.match(f.name) and f.is_file() and not f.is_symlink() and f.stat().st_size <= KEPT_BYTES:
+                    text = f.read_text()
+                    try:
+                        json.loads(text)
+                    except ValueError:
+                        continue
+                    found[f.name] = text
+        return found
+
+    own, others = {}, {}
+    for node in nodes:
+        if mine := of(store.root / "kept" / run / node):
+            own[node] = mine
+        for host in sorted(p for p in (store.root / "kept-from").glob("*") if p.is_dir() and not p.is_symlink()):
+            if theirs := of(host / run / node):
+                others.setdefault(host.name, {})[node] = theirs
+    return own, others
+
+
+def inherit_kept(store: Store, run_from: str, run: str, nodes):
+    """The replies kept for these steps of `run_from`, for `run` too (the run that carries it on): carried on again, here
+    or on another machine, it still pays for none of them."""
+    for base in (store.root / "kept", *sorted(p for p in (store.root / "kept-from").glob("*") if p.is_dir() and not p.is_symlink())):
+        for node in nodes:
+            src = base / run_from / node
+            if not src.is_dir() or src.is_symlink():
+                continue
+            for f in sorted(src.glob("*.json")):
+                to = base / run / node / f.name
+                if KEPT.match(f.name) and f.is_file() and not f.is_symlink() and not to.exists():
+                    to.parent.mkdir(parents=True, exist_ok=True)
+                    part = to.with_name(f".{to.name}.{os.getpid()}")
+                    shutil.copyfile(f, part)
+                    os.replace(part, to)
+
+
 def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, str], allow_uploads: bool,
-          allow_downloads: bool, linger_s: float | None = None) -> dict:
+          allow_downloads: bool, linger_s: float | None = None, continues: str | None = None,
+          finished: dict[str, dict] | None = None) -> dict:
     """Send what the run needs (module docstring, steps 1-4) and start it there: the host's answer. `linger_s`: the
-    host is a pod made for the run, removed this long after the run ends (pod_run.py)."""
-    declared = {s for n in graph.nodes.values() for s in (*n.manifest.secrets, *n.manifest.download_secrets)}
+    host is a pod made for the run, removed this long after the run ends (pod_run.py). `continues`, `finished`: the
+    run carries on one of this store's, whose finished steps (finished_steps) it is given as done: each result a step
+    still to run reads is sent as the inputs are, and the replies kept for those steps go in the spec."""
+    # only the keys of steps that run: a step given as done (finished) needs none
+    declared = {s for n in graph.nodes.values() if n.id not in (finished or {})
+                for s in (*n.manifest.secrets, *n.manifest.download_secrets)}
     keys = {k: v for k, v in secrets.items() if k in declared} if remote.host.keys else {}
     # whose cache there its gated weights go in (hosts.hf_home), found before anything is sent
     try:
@@ -453,9 +573,17 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
     had = json.loads(record(run).read_text()) if record(run).exists() else {}
     if problem := record_conflict(run, mine):
         raise RemoteError(problem)
+    finished = finished or {}
     if "host" not in had:   # never started (a record of only its pod: one made for it a moment ago, pod_run.launch)
         record(run).parent.mkdir(parents=True, exist_ok=True)
-        record(run).write_text(json.dumps({**had, **mine}))
+        # the steps it is given as done, as this machine has them: what an import takes them from, never the host's
+        # account of them
+        given = {n: {"outputs": {k: a.to_json() for k, a in f["outputs"].items()},
+                     **{k: f["task"][k] for k in ("state", "runner", "cache_key", "usage", "started_at", "finished_at")}}
+                 for n, f in finished.items()}
+        record(run).write_text(json.dumps({**had, **mine, **({"continues": continues, "seeded": given} if continues else {})}))
+        if continues:
+            inherit_kept(Store(home()), continues, run, [n for n in graph.nodes if n not in finished])
     remote.copy, remote.interpreter   # the copy and its environment before the video: a host that cannot run it gets no clip
     had = json.loads(record(run).read_text())
     if "copy" not in had:   # the copy it started with: status, attach and fetch call it (Remote.use_copy_of)
@@ -467,7 +595,26 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
                                               "allow_downloads": allow_downloads, "keys": keys, "hf_account": account}).encode())
     for name in graph.spec.inputs:
         remote.send_input(Path(mine["inputs"][name]), inputs[name]["sha256"], run, name)
+    # a run that carries one on: the steps this record gives it as done (the first start's: a start asked again gives
+    # the same), each result a step still to run reads sent as the inputs are, and the replies kept for those steps
+    seeded = json.loads(record(run).read_text()).get("seeded") or {}
+    seeds, kept, kept_from = {}, {}, {}
+    if seeded:
+        store = Store(home())
+        read = {(r.node, r.name) for n, node in graph.nodes.items() if n not in seeded for r in node.inputs.values() if r.node in seeded}
+        for node_id, given in seeded.items():
+            outs = {}
+            for name, a in given["outputs"].items():
+                art = Artifact.from_json(a)
+                outs[name] = {"hash": art.hash, "shape": art.shape, "type": art.type, "filename": art.path.name if art.shape == "file" else None}
+                if (node_id, name) in read:
+                    if not store.has(art):
+                        raise RemoteError(f"{node_id}.{name} of run {json.loads(record(run).read_text()).get('continues')} is no longer in this store")
+                    remote.send_input(art.path, art.hash, run, f"{node_id}-{name}", tree=art.shape == "tree")
+            seeds[node_id] = {"outputs": outs, "usage": _usage(given["usage"]), "runner": given["runner"]}
+        kept, kept_from = kept_replies_of(store, run, [n for n in graph.nodes if n not in seeded])
     spec = {"run": run, "graph": sent, "inputs": inputs, "allow_uploads": allow_uploads, "allow_downloads": allow_downloads,
+            **({"seeds": seeds, "kept": kept, "kept_from": kept_from} if seeded else {}),
             "nodes": remote.nodes, "keys": keys, "hf_account": account,
             # the host's retention, for the runs coordinated there (remote_coordinator.prune)
             "keep_s": remote.host.keep_s, "min_free_gb": remote.host.min_free_gb,
@@ -897,18 +1044,31 @@ def import_run(store: Store, host: Host, run_id: str, graph: Graph, mine: dict, 
     made: dict[str, dict[str, Artifact]] = {}
     verified: dict[str, str] = {}
     refused = 0
+    # the steps the run was given as done (a run carried on there): this machine's own results, from its record. The
+    # host must account for each as it was given, and no more is taken from it for them: not where they ran, not a key
+    seeded = mine.get("seeded") or {}
+    for node_id, given in seeded.items():
+        t = dump["tasks"].get(node_id) or {}
+        want = {k: {f: a[f] for f in ("hash", "shape", "type")} for k, a in given["outputs"].items()}
+        if t.get("state") != "succeeded" or t["outputs"] != want:
+            raise RemoteError(f"{node_id}: the host's account of a step run {run_id} was given as done is not what it was given")
     for node_id, node in graph.nodes.items():   # in order: a node's inputs are its upstream's outputs, checked first
         t = dump["tasks"][node_id]
         if t["state"] not in ("succeeded", "cached"):
             continue
         made[node_id] = {k: _artifact(store, a) for k, a in t["outputs"].items()}
+        if node_id in seeded:
+            continue
         inputs = {}
         for name, ref in node.inputs.items():
             if ref.node is None:
                 inputs[name] = sources[ref.name]
             elif ref.node in made:
                 inputs[name] = made[ref.node][ref.name]
-        if len(inputs) == len(node.inputs) and t["cache_key"] in expected_keys(coord, host, node, inputs):
+        # never a result it says holds another machine's replies (a step carried on from replies that came back with an
+        # earlier run: usage.replies_from): that machine's word, no cache entry here, as the scheduler makes none
+        if len(inputs) == len(node.inputs) and not t["usage"].get("replies_from") \
+                and t["cache_key"] in expected_keys(coord, host, node, inputs):
             verified[node_id] = t["cache_key"]
         else:
             refused += 1
@@ -948,6 +1108,10 @@ def import_run(store: Store, host: Host, run_id: str, graph: Graph, mine: dict, 
                 runner = f"ssh-{host.name}:{runner.split(':', 1)[1]}"
             row = (t["state"], attempt, attempt or 1, key, runner, t["started_at"], t["finished_at"], t["error_code"],
                    t["error"], t["cost_usd"], _here(t["usage"], host), outputs, t["gpu"], t["gpu_vram_gb"])
+            if node_id in seeded:   # as the run it carries on had it: where it ran, when, and its key there; no charge
+                g = seeded[node_id]
+                row = (g["state"], attempt, attempt or 1, g["cache_key"], g["runner"], g["started_at"], g["finished_at"], None,
+                       None, 0.0, g["usage"], outputs, None, 0)
             if now:
                 db.execute("UPDATE tasks SET state=?, attempt=?, first_attempt=?, cache_key=?, runner=?, started_at=?, finished_at=?, "
                            "error_code=?, error=?, cost_usd=?, usage=?, outputs=?, gpu=?, gpu_vram_gb=?, lease_owner=NULL, "

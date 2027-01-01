@@ -32,6 +32,8 @@ with Node() as node:
             reply = {"value": 100}
             node.keep({"ask": c["ask"]}, reply)
         total += reply["value"]
+    if c.get("fail_unless") and not Path(c["fail_unless"]).exists():
+        raise NodeError("input", "failing until told otherwise")
     time.sleep(c["sleep"])
     failing = node.request["attempt"] <= c["fail_until"]
     if failing and c["fail"] == "crash":

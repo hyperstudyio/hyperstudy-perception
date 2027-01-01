@@ -223,6 +223,32 @@ def test_a_run_that_fails_on_its_pod_is_fetched_and_its_pod_deleted(tmp_path, ru
     assert of(out, "fetched") and of(out, "pod_deleted")[0]["deleted"] and not runpod.pods
 
 
+def test_a_run_that_failed_on_its_pod_is_carried_on_on_a_new_one(tmp_path, runpod, capsys):
+    """`remote continue runpod RUN`: the first run's pod is gone (deleted once it was fetched), so a new pod is made
+    for a new run, given the first one's finished steps: only what was left runs there."""
+    nodes = [work(tmp_path, "a"), work(tmp_path, "b", "$nodes.a.out", fail_unless=str(tmp_path / "mended")),
+             work(tmp_path, "c", "$nodes.b.out")]
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, nodes)), "--allow-uploads", "--max-cost-usd", "5")
+    first = of(out, "run.created")[0]["run"]
+    assert code == 1 and of(out, "run.finished")[-1]["status"] == "failed" and of(out, "fetched") and not runpod.pods
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--max-cost-usd", "5")
+    assert code == 0, [(o.get("node"), o.get("kind"), o.get("message"), o.get("problems")) for o in out if o["type"] in ("event", "error")]
+    run = of(out, "run.created")[0]["run"]
+    assert run != first and len(of(out, "pod")) == 1 and of(out, "fetched")[0]["run"] == run
+    assert of(out, "pod_deleted")[0]["deleted"] and not runpod.pods
+    started = [o["node"] for o in out if o["type"] == "event" and o["kind"] == "task.started"]
+    assert started == ["b", "c"]   # a was given as done
+    code, out = perception(capsys, "status", run)
+    [status] = of(out, "status")
+    assert status["status"] == "succeeded" and status["max_cost_usd"] == 5
+    assert {t["node"]: t["state"] for t in status["tasks"]} == dict.fromkeys("abc", "succeeded")
+    # without a cap of its own it has what the first run had left, which a pod's reservation must fit in
+    code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--dry-run")
+    [plan] = of(out, "remote_plan")
+    assert plan["pod"]["run_max_cost_usd"] < 5
+
+
 def test_the_imported_run_keeps_the_cap_it_was_given(tmp_path, runpod, capsys):
     """Review of #53: its spend here includes the pod, so its cap here is the run's own, not the one the coordinator
     there had (that less the reservation)."""

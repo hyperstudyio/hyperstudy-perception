@@ -1,0 +1,10 @@
+id: test.reads-tree
+version: 1.0.0
+description: Counts the files of an assets tree; fails until `fail_unless` exists (a step another run carries on)
+inputs: {assets: assets.v1}
+outputs: {out: json.v1}
+config:
+  fail_unless: {type: string, default: ""}
+runners:
+  - {kind: self, entry: node.py}
+resources: {cpu_cores: 1, memory_gb: 0.1}
