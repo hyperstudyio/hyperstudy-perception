@@ -1571,6 +1571,26 @@ def test_an_ended_run_is_kept_a_while_whatever_the_retention(tmp_path, monkeypat
     assert rc.prune(store, 0, None) == ["20261029-120000-bbbbbb"]
 
 
+def test_kept_replies_no_run_names_go_whenever_a_prune_looks(tmp_path, monkeypatch):
+    """Review of #66: the replies of a run no row names any more (a prune stopped after its rows went) are removed by
+    the next prune, whether or not it removes a run, from the store's own (kept/) and from each machine's
+    (kept-from/MACHINE/). A run's own go with the run."""
+    import perception.remote_coordinator as rc
+    monkeypatch.setenv("PERCEPTION_HOME", str(tmp_path / "root" / "coordinator"))
+    store = Store(tmp_path / "root" / "coordinator")
+    here, gone = "20261029-120000-aaaaaa", "20261029-120000-cccccc"
+    ended_run(store, here, ago_s=5)
+    for base in ("kept", "kept-from/lab"):
+        for run in (here, gone):
+            (store.root / base / run / "a").mkdir(parents=True)
+            (store.root / base / run / "a" / ("ab" * 32 + ".json")).write_text('{"reply":1}')
+    left = lambda: sorted(p.relative_to(store.root).as_posix() for p in store.root.glob("kept*/**/*.json"))   # noqa: E731
+    assert rc.prune(store, 7 * 86400, None) == []   # no run to remove: the replies no run names go all the same
+    assert left() == [f"kept-from/lab/{here}/a/{'ab' * 32}.json", f"kept/{here}/a/{'ab' * 32}.json"]
+    store.db.execute("UPDATE runs SET finished_at = finished_at - ? WHERE id=?", (rc.PRUNE_GRACE_S + 60, here))
+    assert rc.prune(store, 0, None) == [here] and left() == []
+
+
 def test_the_orchestrators_environment_on_a_pod_has_a_python_no_newer_than_this_machines(tmp_path, monkeypatch):
     """On a pod made for the run, a Python from the package's oldest to this machine's minor version, whose wheels its
     requirements have: a pod has no Python of its own, and uv downloaded the newest it knew, for which av had no wheel

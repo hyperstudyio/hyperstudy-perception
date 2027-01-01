@@ -49,6 +49,48 @@ def test_the_name_classification_has_room_for_every_name_and_for_thinking():
     assert len(entry) / 3 < 40   # well under 40 tokens, at ~3 characters a token
 
 
+def test_a_reply_is_kept_only_once_its_caller_accepts_it(tmp_path, monkeypatch):
+    """Review of #66: a crop check that answers the wrong views is refused by its caller. Were it kept, every later
+    attempt would be given it again and fail the same way; it is not, so the next attempt asks. And a kept reply the
+    caller refuses (kept before this) is asked for again, the new one replacing it."""
+    import json
+    import sys
+    import types
+    from types import SimpleNamespace
+    import pytest
+    from perception_node import Node
+    sdk = types.ModuleType("anthropic")   # the SDK's errors, as ask names them: the step tests run without it
+    for name in ("RateLimitError", "InternalServerError", "APIConnectionError", "AuthenticationError"):
+        setattr(sdk, name, type(name, (Exception,), {}))
+    monkeypatch.setitem(sys.modules, "anthropic", sdk)
+    replies = [[1, 2], [1, 2, 3]]   # the views each call answers, for 3 asked
+    calls = []
+
+    def create(**request):
+        views = replies[len(calls)]
+        calls.append(request)
+        return SimpleNamespace(stop_reason="end_turn", usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+                               content=[SimpleNamespace(type="text", text=json.dumps({"views": [{"view": v, "verdict": "yes"} for v in views]}))])
+
+    node = Node.__new__(Node)
+    node.request, node._replies_from = {"keep_dir": str(tmp_path / "kept")}, []
+    haiku = Haiku.__new__(Haiku)
+    haiku.keeper, haiku.spend = node, lambda *a: None
+    haiku.client = SimpleNamespace(messages=SimpleNamespace(create=create))
+    strips = [b"a", b"b", b"c"]
+    with pytest.raises(ValueError, match="expected 1..3"):
+        haiku.check_crops("chair", strips)
+    assert not list((tmp_path / "kept").glob("*.json")) if (tmp_path / "kept").exists() else True   # refused: not kept
+    assert [v["view"] for v in haiku.check_crops("chair", strips)] == [1, 2, 3] and len(calls) == 2
+    [kept] = (tmp_path / "kept").glob("*.json")
+    assert [v["view"] for v in haiku.check_crops("chair", strips)] == [1, 2, 3] and len(calls) == 2   # kept: not asked
+    # one kept that its caller refuses is asked for again
+    kept.write_text(json.dumps({"reply": {"views": [{"view": 1, "verdict": "yes"}]}}))
+    replies.append([1, 2, 3])
+    assert [v["view"] for v in haiku.check_crops("chair", strips)] == [1, 2, 3] and len(calls) == 3
+    assert len(json.loads(kept.read_text())["reply"]["views"]) == 3
+
+
 def test_the_steps_estimates_reserve_what_the_name_calls_can_cost():
     """A call's ceiling is the most it can cost, and a step's estimate is what the run's cap is checked against before
     it starts: the two are kept together. Shot captions with objects: a shot's caption (under $0.003 on Haiku at its
@@ -75,7 +117,7 @@ def test_a_long_vocabulary_is_classed_in_calls_of_a_fixed_size_that_share_their_
         def __init__(self):
             pass
 
-        def ask(self, content, schema, max_tokens=0):
+        def ask(self, content, schema, max_tokens=0, accept=None):
             text = content[0]["text"]
             names = text.split("\n\nNames:\n")[1].split("\n")
             asked.append((text, max_tokens, names))

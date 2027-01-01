@@ -402,9 +402,12 @@ def cmd_continue(args):
     if args.allow_uploads:
         coord.allow_uploads(args.run_id)
     after = last_event(coord.store, args.run_id)
+    from .scheduler import LeaseHeld
     try:
         coord.carry_on(args.run_id)
-    except ValueError as e:
+    except GraphError as e:   # a step's node is gone or changed since: the run's graph no longer compiles here
+        return graph_error(args, e)
+    except (ValueError, LeaseHeld) as e:
         if args.json:
             emit("error", problems=[str(e)])
         else:
