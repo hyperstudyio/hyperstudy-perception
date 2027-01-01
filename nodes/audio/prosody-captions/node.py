@@ -109,8 +109,11 @@ with Node() as node:
             if "rejected" not in got:
                 node.keep(sent, {"arguments": got["arguments"], "usage": got["usage"], "raw": got["raw"]})
             return got
-        got = asked() if kept is None else sc.caption_attempt(lambda: (kept["arguments"], kept["usage"], kept["raw"]))
-        return {**got, "prompt": text, "ask": asked, "asked_again": []}
+        if kept is None:
+            return {**asked(), "prompt": text, "ask": asked, "sent": sent, "asked_again": []}
+        # (with the reply it had first, when it was asked twice: what both calls cost, and why, stay in the layer)
+        got = sc.caption_attempt(lambda: (kept["arguments"], kept["usage"], kept["raw"]))
+        return {**got, "prompt": text, "ask": asked, "sent": sent, "asked_again": kept.get("asked_again") or []}
 
     def tag(description: str) -> dict:
         sent = {"call": "delivery-tags", "model": sc.TAGGER, "instructions": sc.TAGGER_INSTRUCTIONS, "schema": sc.TAG_SCHEMA,
@@ -152,7 +155,9 @@ with Node() as node:
             raise NodeError("internal", f"{units[k]['id']}: not asked again (the step's reservation would not cover it): "
                                         f"{sc.rejected_text(c['rejected'])}")
         try:
-            captions[k] = {**c, **sc.asked_again(c, c["ask"]())}
+            captions[k] = c = {**c, **sc.asked_again(c, c["ask"]())}
+            # kept as the two calls it took: a later attempt that uses it records the same cost and the same first reply
+            node.keep(c["sent"], {"arguments": c["arguments"], "usage": c["usage"], "raw": c["raw"], "asked_again": c["asked_again"]})
         except ValueError as e:
             raise NodeError("internal", f"{units[k]['id']}: {e}") from None
         tagged[k] = tag(captions[k]["parsed"]["description"])

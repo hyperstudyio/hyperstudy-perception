@@ -28,6 +28,7 @@ class OpenAI:
     bad: set = set()
     prompt_tokens = 100
     tagger_down = False
+    own_words = False   # each caption describes its own line: three questions to the tagger, not one asked three times
     lock = threading.Lock()
 
     def __init__(self, api_key):
@@ -43,7 +44,8 @@ class OpenAI:
             with self.lock:
                 self.calls.append(request)
                 asked = sum(1 for c in self.calls if "tools" in c and c["messages"][1]["content"][0]["text"] == text)
-            arguments = '{"description": "Calm" "tags": []}' if target in self.bad and asked == 1 else json.dumps(GOOD)
+            good = {**GOOD, "description": f"Calm and even: {target}"} if self.own_words else GOOD
+            arguments = '{"description": "Calm" "tags": []}' if target in self.bad and asked == 1 else json.dumps(good)
             message = SimpleNamespace(tool_calls=[SimpleNamespace(function=SimpleNamespace(arguments=arguments))])
             return SimpleNamespace(model=request["model"], usage=usage,
                                    choices=[SimpleNamespace(message=message, finish_reason="tool_calls")])
@@ -114,20 +116,26 @@ def test_an_attempt_after_a_failure_pays_only_for_the_calls_not_yet_answered(tmp
     """Each reply is kept as soon as it is paid for and is the schema's (perception_node.keep): the captions an attempt
     got before its tagger failed are not asked for again, and the layer records what each cost when it was paid for."""
     keep = {"keep_dir": str(tmp_path / "kept")}
-    openai.tagger_down = True
+    openai.tagger_down = openai.own_words = True
+    openai.bad = {"orange lamp."}   # utt:3's first reply is not the schema's: not kept, and asked again next time
     got = run(tmp_path, monkeypatch, **keep)
     assert not got["ok"]
-    assert sum(1 for c in openai.calls if "tools" in c) == 3 and len(list((tmp_path / "kept").glob("*.json"))) == 3
-    openai.tagger_down, before = False, len(openai.calls)
+    assert sum(1 for c in openai.calls if "tools" in c) == 3 and len(list((tmp_path / "kept").glob("*.json"))) == 2
+    openai.tagger_down = False
+    openai.calls.clear()   # (the stub's first reply for utt:3 is the bad one again)
     got = run(tmp_path, monkeypatch, **keep)
     assert got["ok"], got.get("error")
-    assert ["caption" if "tools" in c else "tag" for c in openai.calls[before:]] == ["tag"] * 3
-    assert got["usage"]["calls"] == 3                       # this attempt paid for the tags only
-    assert len(list((tmp_path / "kept").glob("*.json"))) == 4   # the stub's captions are one description: one question to the tagger
+    # the two good captions are not asked for again; utt:3 is asked (not the schema's again), then, after the others'
+    # tags, asked once more and tagged
+    assert ["caption" if "tools" in c else "tag" for c in openai.calls] == ["caption", "tag", "tag", "caption", "tag"]
+    assert got["usage"]["calls"] == 5 and "utt:3" in got["usage"]["asked_again"]
+    assert len(list((tmp_path / "kept").glob("*.json"))) == 6
     first = json.loads((tmp_path / "out" / "prosody.json").read_text())
     before = len(openai.calls)
     got = run(tmp_path, monkeypatch, **keep)                # and a third asks for nothing: the same layer
     assert got["ok"] and len(openai.calls) == before and got["usage"].get("calls", 0) == 0
+    # ... with what utt:3's two calls cost, and its first reply, as the attempt that paid for them recorded (review of #66)
+    assert "utt:3" in got["usage"]["asked_again"]
     again = json.loads((tmp_path / "out" / "prosody.json").read_text())
     strip = lambda d: {k: v for k, v in d.items() if k != "producer"}
     assert strip(first) == strip(again)
