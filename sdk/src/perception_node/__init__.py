@@ -110,7 +110,7 @@ class Node:
         self._outputs: dict[str, dict] = {}
         self._models: list[dict] = []
         self._usage: dict = {}
-        self._replies_from: list[str] = []   # the machines whose kept replies this attempt used (kept)
+        self._replies_from: set[str] = set()   # the machines whose kept replies this attempt used (kept)
         self._gpu_limit: float | None = None
         self._t0 = time.time()
 
@@ -164,8 +164,8 @@ class Node:
             reply = self._kept_reply(Path(folder) / name) if folder else None
             if reply is None or (holds and not (isinstance(reply, dict) and all(k in reply for k in holds))):
                 continue
-            if host and host not in self._replies_from:
-                self._replies_from.append(host)
+            if host:
+                self._replies_from.add(host)   # a set: a step's calls may be made on several threads
             return reply
         return None
 
