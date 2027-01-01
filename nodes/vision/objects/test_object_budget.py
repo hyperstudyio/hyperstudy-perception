@@ -73,7 +73,7 @@ def test_a_reply_is_kept_only_once_its_caller_accepts_it(tmp_path, monkeypatch):
                                content=[SimpleNamespace(type="text", text=json.dumps({"views": [{"view": v, "verdict": "yes"} for v in views]}))])
 
     node = Node.__new__(Node)
-    node.request, node._replies_from = {"keep_dir": str(tmp_path / "kept")}, []
+    node.request, node._replies_from = {"keep_dir": str(tmp_path / "kept")}, set()
     haiku = Haiku.__new__(Haiku)
     haiku.keeper, haiku.spend = node, lambda *a: None
     haiku.client = SimpleNamespace(messages=SimpleNamespace(create=create))
@@ -89,6 +89,19 @@ def test_a_reply_is_kept_only_once_its_caller_accepts_it(tmp_path, monkeypatch):
     replies.append([1, 2, 3])
     assert [v["view"] for v in haiku.check_crops("chair", strips)] == [1, 2, 3] and len(calls) == 3
     assert len(json.loads(kept.read_text())["reply"]["views"]) == 3
+    # a reply of another machine's that the caller refuses was not used: the result is not that machine's word
+    there = tmp_path / "from-lab"
+    there.mkdir()
+    (there / kept.name).write_text(json.dumps({"reply": {"views": [{"view": 1, "verdict": "yes"}]}}))
+    kept.unlink()
+    node.request["kept_from"] = [{"host": "lab", "dir": str(there)}]
+    replies.append([1, 2, 3])
+    assert [v["view"] for v in haiku.check_crops("chair", strips)] == [1, 2, 3] and len(calls) == 4
+    assert node._replies_from == set()
+    kept.unlink()
+    (there / kept.name).write_text(json.dumps({"reply": {"views": [{"view": v, "verdict": "yes"} for v in (1, 2, 3)]}}))
+    assert [v["view"] for v in haiku.check_crops("chair", strips)] == [1, 2, 3] and len(calls) == 4   # used: lab's word
+    assert node._replies_from == {"lab"}
 
 
 def test_the_steps_estimates_reserve_what_the_name_calls_can_cost():

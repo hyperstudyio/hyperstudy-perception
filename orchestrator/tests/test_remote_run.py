@@ -1426,6 +1426,24 @@ def test_an_ended_run_is_kept_a_while_whatever_the_retention(tmp_path, monkeypat
     assert rc.prune(store, 0, None) == ["20261029-120000-bbbbbb"]
 
 
+def test_a_forced_rerun_clears_kept_replies_only_in_the_stores_own_folders(tmp_path):
+    """Review of #66: `rerun --no-cache` walked kept-from/* through links, so a linked machine folder had the replies
+    of another place deleted."""
+    reg = Registry.load(NODES)
+    coord = Coordinator(Store(tmp_path / "store"), reg, [SelfBackend()])
+    doc = json.loads(graph_file(tmp_path, [work("b")]).read_text())
+    run = coord.create_run(compile_graph(doc, reg), doc)
+    elsewhere = tmp_path / "elsewhere" / run / "b"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / ("a" * 64 + ".json")).write_text("{}")
+    own = coord.store.root / "kept-from" / "lab" / run / "b"
+    own.mkdir(parents=True)
+    (own / ("b" * 64 + ".json")).write_text("{}")
+    (coord.store.root / "kept-from" / "linked").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    coord.rerun(run, "b", use_cache=False)
+    assert not own.exists() and list(elsewhere.iterdir())
+
+
 def test_kept_replies_no_run_names_go_whenever_a_prune_looks(tmp_path, monkeypatch):
     """Review of #66: the replies of a run no row names any more (a prune stopped after its rows went) are removed by
     the next prune, whether or not it removes a run, from the store's own (kept/) and from each machine's

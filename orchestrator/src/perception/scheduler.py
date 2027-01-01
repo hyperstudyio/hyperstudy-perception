@@ -241,8 +241,11 @@ class Coordinator:
         if not use_cache:
             # run whatever the cache holds: and whatever replies its earlier attempts (here, or on a host the run came
             # back from) kept, which would answer its calls as the cache would its whole (review of #66)
+            # (never through a link: a folder of the store's own, or it is left)
             for kept in (self.store.root / "kept", *(self.store.root / "kept-from").glob("*")):
-                shutil.rmtree(kept / run_id / from_node, ignore_errors=True)
+                folders = (kept, kept / run_id, kept / run_id / from_node)
+                if all(f.is_dir() and not f.is_symlink() for f in folders):
+                    shutil.rmtree(folders[-1], ignore_errors=True)
         with self.store.tx() as db:
             for node_id in reset:
                 db.execute("""UPDATE tasks SET state='pending', first_attempt=attempt+1, cache_key=NULL, runner=NULL, lease_owner=NULL,
