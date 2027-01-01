@@ -1303,6 +1303,28 @@ def test_a_run_carried_on_here_is_left_as_it_is_by_a_later_fetch(tmp_path, lab, 
     assert asyncio.run(coord.run(run)) == "succeeded"
 
 
+def test_a_run_started_again_on_its_host_is_not_carried_on_here_until_it_is_fetched(tmp_path, lab, capsys):
+    """Review of #67: `continue` went by how the run stood here, which is how it stood at the last fetch. Resumed on
+    its host since, it ran in both places."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail="input", fail_until=2)])
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads")
+    run = of(out, "run.created")[0]["run"]
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    assert not of(out, "error"), out
+    code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads", "--run-id", run)   # resumed there: fails again
+    assert of(out, "run.finished")[-1]["status"] == "failed", out
+    ran = len(executions(Path(rec), "b"))
+    for more in ([], ["--dry-run"]):
+        code, out = perception(capsys, "continue", run, *more)
+        assert code == 1 and "since it was last fetched" in str(of(out, "error")[0]["problems"]), out
+    assert len(executions(Path(rec), "b")) == ran
+    assert Store(tmp_path / "mac").db.execute("SELECT status, continued_here FROM runs WHERE id=?", (run,)).fetchone()[:] == ("failed", 0)
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    code, out = perception(capsys, "continue", run)           # fetched: carried on here (where b runs once more)
+    assert of(out, "run.finished") and len(executions(Path(rec), "b")) == ran + 1, out
+
+
 def test_a_hosts_events_do_not_make_a_run_this_stores_own(tmp_path, lab, capsys):
     """Security review of #67: what says a run was carried on here is the run's own column, which only `continue`
     here sets. A host's events come with its run: one named as this store's own event would have had every later
