@@ -520,6 +520,38 @@ def test_a_run_is_carried_on_once(tmp_path, lab, capsys):
     assert len(executions(Path(rec), "a")) == 1
 
 
+def test_a_run_being_carried_on_elsewhere_is_not_carried_on_here_meanwhile(tmp_path, lab, capsys, monkeypatch):
+    """Review of #68: the steps and the cap the new run is given are worked out at the start of `remote continue`,
+    and that the run is carried on was recorded only once its start was sent (after the video, and a pod). A
+    `continue` here in between ran the steps, and the host ran them again under a cap from before that spend."""
+    import subprocess
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    (tmp_path / "mended").write_text("")
+    real, seen = remote_run.Remote.send_input, {}
+
+    def send_input(self, *args, **kw):
+        if "here" not in seen:   # while the new run's inputs are on their way: a continue here, in another process
+            asked = subprocess.Popen([sys.executable, "-m", "perception.cli", "--json", "--nodes", str(NODES), "continue", first],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                asked.wait(timeout=3)
+                seen["early"] = asked.stdout.read()
+            except subprocess.TimeoutExpired:
+                pass                # it waits for the start
+            seen["here"] = asked
+        return real(self, *args, **kw)
+    monkeypatch.setattr(remote_run.Remote, "send_input", send_input)
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+    run = of(out, "run.created")[0]["run"]
+    said, _ = seen["here"].communicate(timeout=60)
+    assert "early" not in seen and seen["here"].returncode == 1 and f"was carried on as run {run}" in said, (seen, said)
+    assert len(executions(Path(rec), "b")) == 2      # once where it failed, once on the host: never here again
+
+
 def test_a_run_the_host_refuses_to_start_leaves_the_run_it_was_to_carry_on_as_it_was(tmp_path, lab, capsys, monkeypatch):
     rec = str(tmp_path / "rec")
     graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])

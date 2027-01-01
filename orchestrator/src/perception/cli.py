@@ -519,8 +519,10 @@ def cmd_rerun(args):
     if args.allow_uploads:
         coord.allow_uploads(args.run_id)
     after = last_event(coord.store, args.run_id)   # before the rerun writes its own run.rerun event
+    from . import remote_run
     try:
-        coord.rerun(args.run_id, args.from_node, use_cache=not args.no_cache)
+        with remote_run.importing(args.run_id):   # not beside a `remote continue` of it working out what it has left
+            coord.rerun(args.run_id, args.from_node, use_cache=not args.no_cache)
     except ValueError as e:   # carried on elsewhere: that run's to finish
         if args.json:
             emit("error", problems=[str(e)])
@@ -958,6 +960,8 @@ def _graph_to_continue(run_id: str, reg: Registry, max_cost: float | None):
     row = Store(home()).db.execute("SELECT graph, graph_path, max_cost_usd, spent_usd FROM runs WHERE id=?", (run_id,)).fetchone()
     if row is None:
         raise KeyError(f"this machine's store has no run {run_id}")
+    if why := _pod_not_deleted(run_id):
+        raise KeyError(why)
     # what it has left is what its API steps had left: never a deleted pod's unused reservation (_pod_reservation_released)
     left = max(min(row["max_cost_usd"], _cap_without_pod_reservation(run_id, row["max_cost_usd"])) - row["spent_usd"], 0.0)
     doc = json.loads(row["graph"])
@@ -969,6 +973,21 @@ def _graph_to_continue(run_id: str, reg: Registry, max_cost: float | None):
 
 
 def cmd_remote(args):
+    """_cmd_remote. `remote continue HOST RUN` holds RUN's import lock from before it reads what RUN finished and has
+    left of its cap until the new run's start is sent (or it stops short): `continue RUN` and `rerun RUN` here take
+    the same lock, so one asked meanwhile waits, and then finds the run carried on, not steps and money that were
+    counted a moment before as still to run and to spend (review of #68)."""
+    import contextlib
+    from . import remote_run
+    from .scheduler import RUN_ID
+    with contextlib.ExitStack() as held:
+        if args.remote_action == "continue" and not args.dry_run and RUN_ID.match(args.continues or ""):
+            held.enter_context(remote_run.importing(args.continues))
+        args.start_sent = held.close   # called once the start is sent: the lock is not held while the run is followed
+        return _cmd_remote(args)
+
+
+def _cmd_remote(args):
     """A whole run coordinated on a lab server (remote_run.py): `run` checks it may go there, sends it and follows it;
     `status`, `attach` and `fetch` reach a run there from this machine, whether or not this machine started it."""
     from . import pod_run, remote_run
@@ -1109,6 +1128,7 @@ def cmd_remote(args):
                 started = remote_run.start(remote, run_id, graph, doc, secrets, args.allow_uploads, args.allow_downloads,
                                            linger_s=rp["pod"]["linger_s"] if on_pod else None,
                                            continues=continues, finished=finished)
+                args.start_sent()
             except BaseException as e:
                 # the pod made for it goes only when the run cannot have started there: the start was never sent, or
                 # the coordinator there refused it. An answer lost on the way back may hide a run going there: its

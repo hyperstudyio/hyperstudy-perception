@@ -466,7 +466,9 @@ def carried_on_by(store: Store, run_from: str, run: str) -> None:
     on once (review of #68). Its steps left are the new run's from here, and what it had left of its cap is the new
     run's cap; carried on a second time (here, or as another run) that money would be there to spend twice and its
     kept replies paid for again. Decided in one transaction with `continue` here, which finds it carried on (or this
-    finds it running). The same run asked again (--run-id) is the one it was."""
+    finds it running). The same run asked again (--run-id) is the one it was. What RUN_FROM had finished and had left
+    was read before this, under its import lock, which `remote continue` holds until this start is sent
+    (cli.cmd_remote): nothing of it ran here in between."""
     with store.tx() as db:
         row = db.execute("SELECT status, continued_by FROM runs WHERE id=?", (run_from,)).fetchone()
         if row is None:
