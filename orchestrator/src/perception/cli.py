@@ -399,12 +399,39 @@ def cmd_continue(args):
     coord = coordinator(args)
     if not known_run(args, coord.store):
         return 1
-    if args.allow_uploads:
-        coord.allow_uploads(args.run_id)
+    if args.dry_run:
+        # what carrying it on would run, and nothing done: the plan of the run's own graph, as this store has it (not
+        # of a graph file, which may have changed since), each step the run finished marked `done`. The app holds the
+        # steps left to what they were turned on to send before it continues the run
+        try:
+            graph = coord.graph_of(args.run_id)
+        except GraphError as e:
+            return graph_error(args, e)
+        # planned with the leave to send data the run has (or would be given by this command)
+        allowed = bool(coord.store.db.execute("SELECT allow_uploads FROM runs WHERE id=?", (args.run_id,)).fetchone()["allow_uploads"])
+        p = make_plan(coord, graph, allow_downloads=True, allow_uploads=allowed or args.allow_uploads)
+        done = {t["node_id"] for t in coord.store.db.execute(
+            "SELECT node_id FROM tasks WHERE run_id=? AND state IN ('succeeded','cached')", (args.run_id,))}
+        status = coord.store.db.execute("SELECT status FROM runs WHERE id=?", (args.run_id,)).fetchone()["status"]
+        doc = plan_json(p)
+        for n in doc["nodes"]:
+            n["done"] = n["id"] in done
+        # it would go on here: a run that stopped short, each step left with a place to run, the keys it needs, and
+        # leave to send what it sends (Plan.ok, of the steps left)
+        doc["ok"] = status in ("failed", "canceled") and all(
+            n.where and not n.missing_secrets and (p.allow_uploads or n.cached or not n.upload_to) for n in p.nodes if n.id not in done)
+        if args.json:
+            emit("plan", **doc, run=args.run_id, status=status)
+        else:
+            print(p.render(explain=False))
+            print(f"run {args.run_id} ({status}): done {', '.join(sorted(done)) or 'nothing'}")
+        return 0 if doc["ok"] else 1
     after = last_event(coord.store, args.run_id)
     from .scheduler import LeaseHeld
     try:
         coord.carry_on(args.run_id)
+        if args.allow_uploads:   # only for a run this carries on: one refused (still running elsewhere) is as it was
+            coord.allow_uploads(args.run_id)
     except GraphError as e:   # a step's node is gone or changed since: the run's graph no longer compiles here
         return graph_error(args, e)
     except (ValueError, LeaseHeld) as e:
@@ -1449,6 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
     co = sub.add_parser("continue", help="carry on a run that failed or was canceled: finished steps keep their results")
     co.add_argument("run_id")
     co.add_argument("--allow-uploads", action="store_true", help="let the run's nodes send data off this machine from now on")
+    co.add_argument("--dry-run", action="store_true", help="print the plan of the run's graph, its finished steps marked done, and do nothing")
     co.set_defaults(fn=cmd_continue)
     rr = sub.add_parser("rerun")
     rr.add_argument("run_id")
