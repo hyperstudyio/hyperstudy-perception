@@ -460,6 +460,32 @@ def record_conflict(run: str, mine: dict) -> str | None:
     return None
 
 
+def carried_on_by(store: Store, run_from: str, run: str) -> None:
+    """Record that `run` carries `run_from` on, just before its start is sent, or refuse (RemoteError): a run is carried
+    on once (review of #68). Its steps left are the new run's from here, and what it had left of its cap is the new
+    run's cap; carried on a second time (here, or as another run) that money would be there to spend twice and its
+    kept replies paid for again. Decided in one transaction with `continue` here, which finds it carried on (or this
+    finds it running). The same run asked again (--run-id) is the one it was."""
+    with store.tx() as db:
+        row = db.execute("SELECT status, continued_by FROM runs WHERE id=?", (run_from,)).fetchone()
+        if row is None:
+            raise RemoteError(f"this machine's store has no run {run_from}")
+        if row["continued_by"] not in (None, run):
+            raise RemoteError(carried_on_already(run_from, row["continued_by"]))
+        if row["status"] == "running":
+            raise RemoteError(f"run {run_from} is still running here")
+        db.execute("UPDATE runs SET continued_by=? WHERE id=?", (run, run_from))
+
+
+def carried_on_already(run_from: str, by: str) -> str:
+    try:
+        host = json.loads(record(by).read_text()).get("host")
+    except (OSError, ValueError):
+        host = None
+    return (f"run {run_from} was carried on as run {by}" + (f" on {host}" if host else "") + ": that is the run to continue"
+            + (f" (or to ask for again: perception remote continue {host} {run_from} --run-id {by})" if host else ""))
+
+
 def finished_steps(store: Store, run_from: str, graph: Graph, registry) -> dict[str, dict]:
     """The steps of `graph` that a run of this store's has finished, for a run carried on elsewhere (`remote continue`):
     node -> {outputs (this store's artifacts), task (its row)}. A step is one only if it is the same step (its node and
@@ -474,6 +500,13 @@ def finished_steps(store: Store, run_from: str, graph: Graph, registry) -> dict[
         raise RemoteError(f"this machine's store has no run {run_from}")
     if row["status"] == "running":
         raise RemoteError(f"run {run_from} is still running here")
+    # nor while the process that ran it still holds a step of it (a canceled run's loop may not have seen the cancel
+    # yet): that step would run here and there (review of #68; as `continue` here is refused)
+    from .scheduler import LeaseHeld
+    try:
+        coord.not_held(store.db, run_from)
+    except LeaseHeld as e:
+        raise RemoteError(str(e))
     try:
         was = coord.graph_of(run_from)
     except GraphError as e:
@@ -627,6 +660,8 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
             **({"linger_s": linger_s} if linger_s is not None else {})}
     data = json.dumps(spec).encode()
     del keys, spec
+    if now.get("continues"):
+        carried_on_by(Store(home()), now["continues"], run)
     remote.start_sent = True
     had = json.loads(record(run).read_text())
     # from here the run may be going there, answered or not (a pod's --run-id: review of #53); not answered yet, as a
@@ -635,7 +670,15 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
     # `continue` here waits for that, review of #67)
     record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k != "start_answered"}, "start_sent": True,
                                        "started_since_import": True}))
-    got = remote.call("start", data=data)
+    try:
+        got = remote.call("start", data=data)
+    except RemoteError as e:
+        # the coordinator there refused it, and the run was never there: the run it was to carry on is as it was. (An
+        # answer lost on the way leaves it this run's: it may be going there, and --run-id asks again)
+        if now.get("continues") and getattr(e, "answer", None) is not None and not had.get("start_answered"):
+            with Store(home()).tx() as db:
+                db.execute("UPDATE runs SET continued_by=NULL WHERE id=? AND continued_by=?", (now["continues"], run))
+        raise
     had = json.loads(record(run).read_text())
     if not had.get("start_answered"):   # the run is there from now: one it then has no longer was lost (review of #55)
         record(run).write_text(json.dumps({**had, "start_answered": True}))

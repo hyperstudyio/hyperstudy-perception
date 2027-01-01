@@ -462,6 +462,78 @@ def test_a_run_with_no_step_finished_is_carried_on_there_with_the_replies_it_pai
     assert json.loads((Path(rec) / "b-1.asked").read_text()) is False      # not asked again there
 
 
+def test_a_run_is_carried_on_once(tmp_path, lab, capsys):
+    """Review of #68: nothing said a run had been carried on, so it could be again (there as another run, or here),
+    each time with what it had left of its cap to spend and its replies to pay for."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")    # fails there too
+    run = of(out, "run.created")[0]["run"]
+    assert of(out, "run.finished")[0]["status"] == "failed", out
+    ran, sent = len(executions(Path(rec), "b")), len(starts(tmp_path))
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 1 and f"was carried on as run {run} on lab" in str(of(out, "error")[0]["problems"]), out
+    code, out = perception(capsys, "continue", first)
+    assert code == 1 and f"was carried on as run {run}" in str(of(out, "error")[0]["problems"]), out
+    code, out = perception(capsys, "continue", first, "--dry-run")
+    [plan] = of(out, "plan")
+    assert code == 1 and plan["ok"] is False and plan["continued_by"] == run
+    assert (len(executions(Path(rec), "b")), len(starts(tmp_path))) == (ran, sent)
+    # the run that carried it on is the one to continue: fetched, and finished here
+    code, out = perception(capsys, "remote", "fetch", "lab", run)
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "continue", run)
+    assert code == 0 and of(out, "run.finished")[-1]["status"] == "succeeded", out
+    assert len(executions(Path(rec), "a")) == 1
+
+
+def test_a_run_the_host_refuses_to_start_leaves_the_run_it_was_to_carry_on_as_it_was(tmp_path, lab, capsys, monkeypatch):
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    real = remote_run.Remote.call
+
+    def call(self, action, *args, **kw):
+        if action == "start":
+            e = remote_run.RemoteError("the host will not start it")
+            e.answer = {"ok": False}
+            raise e
+        return real(self, action, *args, **kw)
+    monkeypatch.setattr(remote_run.Remote, "call", call)
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 1 and "will not start it" in str(of(out, "error")[0]["problems"]), out
+    mac = Store(tmp_path / "mac")
+    assert mac.db.execute("SELECT continued_by FROM runs WHERE id=?", (first,)).fetchone()[0] is None
+    monkeypatch.setattr(remote_run.Remote, "call", real)
+    (tmp_path / "mended").write_text("")
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 0 and of(out, "run.finished")[0]["status"] == "succeeded", out
+
+
+def test_a_run_whose_step_is_still_held_here_is_not_carried_on_elsewhere(tmp_path, lab, capsys):
+    """Review of #68: a canceled run's loop may still hold a step (it has not seen the cancel yet). `continue` here
+    is refused then; `remote continue` was not, and the step ran here and there."""
+    rec = str(tmp_path / "rec")
+    graph = graph_file(tmp_path, [work("a", record_dir=rec), work("b", "$nodes.a.out", record_dir=rec, fail_unless=str(tmp_path / "mended"))])
+    code, out = perception(capsys, "run", str(graph))
+    first = of(out, "run.created")[0]["run"]
+    mac = Store(tmp_path / "mac")
+    mac.db.execute("UPDATE tasks SET lease_owner='another', lease_expires=? WHERE run_id=? AND node_id='b'", (time.time() + 60, first))
+    mac.db.commit()
+    sent = len(starts(tmp_path)) if (tmp_path.parent / f"{tmp_path.name}-record" / "start.stdin").exists() else 0
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 1 and "still held by the process that was running it" in str(of(out, "error")[0]["problems"]), out
+    assert not (tmp_path.parent / f"{tmp_path.name}-record" / "start.stdin").exists() or len(starts(tmp_path)) == sent
+    mac.db.execute("UPDATE tasks SET lease_owner=NULL, lease_expires=NULL WHERE run_id=?", (first,))
+    mac.db.execute("UPDATE runs SET coordinator='another', coordinator_expires=? WHERE id=?", (time.time() + 60, first))
+    mac.db.commit()
+    code, out = perception(capsys, "remote", "continue", "lab", first, "--allow-uploads")
+    assert code == 1 and "still held by the process that was running it" in str(of(out, "error")[0]["problems"]), out
+
+
 def test_a_kept_reply_the_host_names_anywhere_but_its_runs_folder_is_refused():
 
     hex64 = "ab" * 32

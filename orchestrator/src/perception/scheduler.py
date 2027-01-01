@@ -202,6 +202,21 @@ class Coordinator:
         graph.source = Path(row["graph_path"]) if row["graph_path"] else None
         return graph
 
+    def not_held(self, db, run_id: str) -> None:
+        """LeaseHeld while a coordinator other than this one still holds a task of the run, or its loop is still
+        going: one that has not yet seen the run was canceled would go on beside whatever carries the run on."""
+        held = db.execute("SELECT node_id, lease_expires FROM tasks WHERE run_id=? AND lease_owner IS NOT NULL AND lease_owner!=? "
+                          "AND lease_expires > ? ORDER BY lease_expires DESC", (run_id, self.owner, time.time())).fetchall()
+        if held:
+            raise LeaseHeld(f"run {run_id} is still held by the process that was running it (its lease on "
+                            f"{held[0]['node_id']} runs {held[0]['lease_expires'] - time.time():.0f} s more): try again then")
+        # nor while its loop is still going with nothing of the run held at the moment (steps waiting to be tried
+        # again, or for GPU memory): a cancel does not wait for the loop to see it (review of #67)
+        loop = db.execute("SELECT coordinator, coordinator_expires FROM runs WHERE id=?", (run_id,)).fetchone()
+        if loop["coordinator"] not in (None, self.owner) and (loop["coordinator_expires"] or 0) > time.time():
+            raise LeaseHeld(f"run {run_id} is still held by the process that was running it (for "
+                            f"{loop['coordinator_expires'] - time.time():.0f} s more, unless it ends sooner): try again then")
+
     def carry_on(self, run_id: str) -> list[str]:
         """A run that failed or was canceled, set to go on from where it stopped: every step that did not finish is
         pending again (one that failed, one canceled, one that never started), and every step that finished keeps its
@@ -215,17 +230,10 @@ class Coordinator:
         # refused; and never while a coordinator still holds a task of the run (one that has not yet seen the run was
         # canceled would go on beside the one this starts: LeaseHeld, as a resume is refused)
         with self.store.tx() as db:
-            held = db.execute("SELECT node_id, lease_expires FROM tasks WHERE run_id=? AND lease_owner IS NOT NULL AND lease_owner!=? "
-                              "AND lease_expires > ? ORDER BY lease_expires DESC", (run_id, self.owner, time.time())).fetchall()
-            if held:
-                raise LeaseHeld(f"run {run_id} is still held by the process that was running it (its lease on "
-                                f"{held[0]['node_id']} runs {held[0]['lease_expires'] - time.time():.0f} s more): try again then")
-            # nor while its loop is still going with nothing of the run held at the moment (steps waiting to be tried
-            # again, or for GPU memory): a cancel does not wait for the loop to see it (review of #67)
-            loop = db.execute("SELECT coordinator, coordinator_expires FROM runs WHERE id=?", (run_id,)).fetchone()
-            if loop["coordinator"] not in (None, self.owner) and (loop["coordinator_expires"] or 0) > time.time():
-                raise LeaseHeld(f"run {run_id} is still held by the process that was running it (for "
-                                f"{loop['coordinator_expires'] - time.time():.0f} s more, unless it ends sooner): try again then")
+            self.not_held(db, run_id)
+            by = db.execute("SELECT continued_by FROM runs WHERE id=?", (run_id,)).fetchone()["continued_by"]
+            if by:   # carried on elsewhere already (`remote continue`): its steps left, and its cap, are that run's
+                raise ValueError(f"run {run_id} was carried on as run {by}: that is the run to continue")
             # (continued_here: from here the run is this store's own, whatever a host it came from says of it:
             # remote_run.import_run leaves it as it is)
             if db.execute("UPDATE runs SET status='running', finished_at=NULL, continued_here=1 WHERE id=? AND status IN ('failed','canceled')",

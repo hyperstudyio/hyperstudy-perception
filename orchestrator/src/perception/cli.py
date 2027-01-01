@@ -430,10 +430,11 @@ def cmd_continue(args):
             n["done"] = n["id"] in done
         # it would go on here: a run that stopped short, each step left with a place to run, the keys it needs, and
         # leave to send what it sends (Plan.ok, of the steps left)
-        doc["ok"] = status in ("failed", "canceled") and all(
+        by = coord.store.db.execute("SELECT continued_by FROM runs WHERE id=?", (args.run_id,)).fetchone()["continued_by"]
+        doc["ok"] = status in ("failed", "canceled") and not by and all(
             n.where and not n.missing_secrets and (p.allow_uploads or n.cached or not n.upload_to) for n in p.nodes if n.id not in done)
         if args.json:
-            emit("plan", **doc, run=args.run_id, status=status)
+            emit("plan", **doc, run=args.run_id, status=status, **({"continued_by": by} if by else {}))
         else:
             print(p.render(explain=False))
             print(f"run {args.run_id} ({status}): done {', '.join(sorted(done)) or 'nothing'}")
@@ -984,6 +985,10 @@ def cmd_remote(args):
             if continues:
                 rp["continues"] = continues
             run_id = args.run_id or new_run_id()
+            if continues:   # carried on once (review of #68): refused now, before a plan is shown or a pod made for it
+                by = Store(home()).db.execute("SELECT continued_by FROM runs WHERE id=?", (continues,)).fetchone()["continued_by"]
+                if by and by != run_id:
+                    return problem(remote_run.carried_on_already(continues, by))
             if on_pod:
                 # a run whose pod is gone (fetched, canceled) has ended: another pod would run every step again (review of #53)
                 had = json.loads(remote_run.record(run_id).read_text()) if remote_run.record(run_id).exists() else {}
