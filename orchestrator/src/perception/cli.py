@@ -399,6 +399,18 @@ def cmd_continue(args):
     coord = coordinator(args)
     if not known_run(args, coord.store):
         return 1
+    # a run from a host, started there again since it was last fetched: how it stands here is from before that start.
+    # Carried on here it could run in both places, each under the whole cap, and nothing made there since would ever
+    # be imported (review of #67; the other order is refused by `remote run`)
+    from . import remote_run
+    if there := remote_run.started_since_import(args.run_id):
+        why = (f"run {args.run_id} was started on {there} since it was last fetched: "
+               f"perception remote fetch {there} {args.run_id}, then continue it")
+        if args.json:
+            emit("error", problems=[why])
+        else:
+            print(f"perception continue: {why}", file=sys.stderr)
+        return 1
     if args.dry_run:
         # what carrying it on would run, and nothing done: the plan of the run's own graph, as this store has it (not
         # of a graph file, which may have changed since), each step the run finished marked `done`. The app holds the

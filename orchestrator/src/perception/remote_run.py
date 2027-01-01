@@ -631,7 +631,10 @@ def start(remote: Remote, run: str, graph: Graph, doc: dict, secrets: dict[str, 
     had = json.loads(record(run).read_text())
     # from here the run may be going there, answered or not (a pod's --run-id: review of #53); not answered yet, as a
     # resume's start may find the run gone from there and make it again (review of #55)
-    record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k != "start_answered"}, "start_sent": True}))
+    # (started_since_import: what this store has of the run is from before this start, until the next import of it:
+    # `continue` here waits for that, review of #67)
+    record(run).write_text(json.dumps({**{k: v for k, v in had.items() if k != "start_answered"}, "start_sent": True,
+                                       "started_since_import": True}))
     got = remote.call("start", data=data)
     had = json.loads(record(run).read_text())
     if not had.get("start_answered"):   # the run is there from now: one it then has no longer was lost (review of #55)
@@ -815,6 +818,17 @@ def checked(dump: dict, run: str, graph: Graph) -> dict:
 
 
 _importing: set[str] = set()   # the runs this process holds `importing` for
+
+
+def started_since_import(run: str) -> str | None:
+    """The host a run was started on (or resumed: `remote run HOST GRAPH --run-id RUN`) since this store last imported
+    it, if it was: what this store has of the run is then from before that start, and says nothing of whether it is
+    going there now. None for a run of this machine's own, and for one imported since its last start."""
+    try:
+        had = json.loads(record(run).read_text())
+    except (OSError, ValueError):
+        return None
+    return str(had.get("host") or "its host") if had.get("started_since_import") else None
 
 
 @contextlib.contextmanager
@@ -1171,7 +1185,8 @@ def import_run(store: Store, host: Host, run_id: str, graph: Graph, mine: dict, 
     # the record as it was written at the start (its graph as started: what a later start is compared with), and how far
     # imports have gone
     kept_record = json.loads(record(run_id).read_text())
-    record(run_id).write_text(json.dumps({**kept_record, "imported_events": after, "imported_attempts": imported_attempts}))
+    record(run_id).write_text(json.dumps({**kept_record, "imported_events": after, "imported_attempts": imported_attempts,
+                                          "started_since_import": False}))
     return {"tasks": tasks_in, "tasks_kept": len(rerun_here), "cache_added": added, "cache_kept": kept,
             "cache_refused": refused, "objects": brought}
 
