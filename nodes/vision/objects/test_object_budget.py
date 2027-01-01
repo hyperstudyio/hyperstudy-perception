@@ -11,7 +11,8 @@ import pytest
 
 from budget import GB, segment_bytes, shot_frame_count, too_long
 from conftest import level
-from haiku import name_classes_max_tokens, reply_json
+from haiku import (MAX_OBJECTS, PRICE_PER_MTOK, NAME_TOKENS, NAMES_A_CALL, NAMES_INSTRUCTIONS, Haiku, name_batches, name_classes_max_tokens,
+                   reply_json)
 from perception_node import NodeError
 from shot_frames import shot_frames
 
@@ -37,14 +38,63 @@ def test_a_refusal_is_the_inputs():
     assert e.value.code == "input"
 
 
-def test_the_name_classification_has_room_for_every_name():
-    """The bake-off's 4000 tokens for a clip's few dozen names; about 40 tokens a name beyond that (an entry is ~25),
-    so a film's vocabulary is not cut off."""
-    assert name_classes_max_tokens(27) == 4000   # OOO's vocabulary: the bake-off's call, unchanged
-    for n in (150, 400, 2000):
-        assert name_classes_max_tokens(n) >= 40 * n
+def test_the_name_classification_has_room_for_every_name_and_for_thinking():
+    """The bake-off's 4000 tokens and 100 a name: an entry is ~25, and the rest is the thinking Haiku 5.5 does by
+    default, which max_tokens counts (40 a name, the answer's alone, cut off a 45-minute video's names)."""
+    assert name_classes_max_tokens(0) == 4000
+    for n in (27, 150, NAMES_A_CALL):
+        assert name_classes_max_tokens(n) == 4000 + 100 * n
+    assert name_classes_max_tokens(NAMES_A_CALL) <= 128000   # what the model can return at all
     entry = json.dumps({"name": "yellow cardigan", "family": "upper-body clothing", "kind": "individual", "worn": True})
     assert len(entry) / 3 < 40   # well under 40 tokens, at ~3 characters a token
+
+
+def test_the_steps_estimates_reserve_what_the_name_calls_can_cost():
+    """A call's ceiling is the most it can cost, and a step's estimate is what the run's cap is checked against before
+    it starts: the two are kept together. Shot captions with objects: a shot's caption (under $0.003 on Haiku at its
+    4000 tokens) and its 8 names at most, under the $0.004 a shot its manifest reserves (each call's first 4000
+    tokens, one call for 400 names, are within what is left: a shot's share is 4000 * 8 / 400 tokens)."""
+    import re
+    from pathlib import Path
+    manifest = (Path(__file__).resolve().parents[2] / "vlm" / "shot-captions-objects" / "manifest.yaml").read_text()
+    # a shot's names at most and its share of each call's first 4000 tokens, unrounded (review of #65: spent rounds
+    # to 4 places, which the share alone is under)
+    a_shot = (MAX_OBJECTS * NAME_TOKENS + 4000 * MAX_OBJECTS / NAMES_A_CALL) * PRICE_PER_MTOK[1] / 1e6
+    captions = float(re.search(r"^cost: \{usd: \{claude-haiku-5-5: ([0-9.]+),", manifest, re.M).group(1))
+    assert 0.003 + a_shot <= captions
+    assert name_classes_max_tokens(NAMES_A_CALL) >= 2 * 19127   # twice what a call of 400 names was measured to take
+
+
+def test_a_long_vocabulary_is_classed_in_calls_of_a_fixed_size_that_share_their_families():
+    """A reply's length does not grow with the video: the names go NAMES_A_CALL at a time, and a later call is told the
+    families the earlier ones used, as a family groups names across the whole video. A clip's vocabulary is one call,
+    with the prompt it always had."""
+    asked = []
+
+    class Stub(Haiku):
+        def __init__(self):
+            pass
+
+        def ask(self, content, schema, max_tokens=0):
+            text = content[0]["text"]
+            names = text.split("\n\nNames:\n")[1].split("\n")
+            asked.append((text, max_tokens, names))
+            # "Chair ": a family is listed to later calls as it is compared (lower case, no space around it)
+            return {"names": [{"name": n, "family": "Chair " if n.startswith("chair") else f"family of call {len(asked)}",
+                               "kind": "individual", "worn": False} for n in names]}
+
+    few = ["necklace", "pearl necklace"]
+    assert [e["name"] for e in Stub().name_classes(few)] == few
+    assert asked[0][0] == NAMES_INSTRUCTIONS + "\n\nNames:\n" + "\n".join(few) and len(asked) == 1
+    asked.clear()
+    many = sorted(f"chair {i}" for i in range(NAMES_A_CALL)) + sorted(f"thing {i}" for i in range(NAMES_A_CALL + 5))
+    answer = Stub().name_classes(many)
+    assert [e["name"] for e in answer] == many and [len(a[2]) for a in asked] == [NAMES_A_CALL, NAMES_A_CALL, 5]
+    assert name_batches(many) == [a[2] for a in asked]
+    assert "Families already used" not in asked[0][0]
+    assert asked[1][0].split("\n\nNames:\n")[0].endswith("\nchair")                       # the first call's one family
+    assert asked[2][0].split("\n\nNames:\n")[0].endswith("\nchair\nfamily of call 2")     # each once, in order
+    assert all(limit == name_classes_max_tokens(len(names)) for _, limit, names in asked)
 
 
 def test_a_shots_frames_are_counted_as_shot_frames_counts_them(clip):

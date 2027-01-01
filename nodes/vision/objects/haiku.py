@@ -12,8 +12,8 @@ vocabulary's rules changed (below). The names step (names.py) makes the first tw
    nouns, as SAM 3 grounds them: "track jacket" found nothing in 10 shots of two runs, "full-face helmet" nothing in
    16 and 15, "yellow overshirt" nothing in 9. Patterns, prints, hair and wigs are not objects ("daisy pattern" gave
    10 one-track objects, each a daisy on a cardigan; a man's curly hair became a "curly wig").
-2. name classes: one call over the clip's whole name list -> each name's family, kind (individual / lookalike) and
-   whether it is worn.
+2. name classes: the clip's whole name list, NAMES_A_CALL names a call (one call for a clip) -> each name's family, kind
+   (individual / lookalike) and whether it is worn. A later call is given the families of the earlier ones.
 3. crop check: per label, VERIFY_BATCH tracks a call, each track as three outlined moments side by side ->
    object / graphic / absent.
 
@@ -138,10 +138,31 @@ def spent(tokens_in: int, tokens_out: int) -> float:
     return round((tokens_in * PRICE_PER_MTOK[0] + tokens_out * PRICE_PER_MTOK[1]) / 1e6, 4)
 
 
+NAMES_A_CALL = 400   # names classed in one call: a reply's length is bounded, whatever the video's length
+NAME_TOKENS = 100    # a name's share of its call's ceiling: its entry (~25 tokens) and the thinking spent on it
+
+
 def name_classes_max_tokens(n_names: int) -> int:
-    """Room for the name classification's reply: the bake-off's 4000 tokens for a clip's few dozen names, and about 40
-    a name beyond that (an entry is ~25 tokens), so a long film's vocabulary is not cut off."""
-    return max(4000, 2000 + 40 * n_names)
+    """The ceiling on one name classification call: the bake-off's 4000 tokens and NAME_TOKENS a name. Haiku 5.5 thinks
+    by default and max_tokens counts it, so a ceiling for the answer alone (40 a name) cut off a 45-minute video's
+    names after every shot was captioned. Measured (2027-01-01, made-up names, effort medium, one call each): an
+    entry is 30 tokens, and a call took 1928 tokens for 27 names, 5854 for 100 and 19127 for 400 (48 to 71 a name; the
+    old ceiling was 18000 for 400); 400 more given the first call's 45 families took 18838 and made no new family. The ceiling is also the most the call can cost, which the captions step's
+    estimate reserves (vlm.shot-captions-objects' cost: NAME_TOKENS a name, 8 names a shot at most)."""
+    return 4000 + NAME_TOKENS * n_names
+
+
+def name_batches(names: list[str]) -> list[list[str]]:
+    """The names in calls of NAMES_A_CALL at most, so a reply's length does not grow with the video."""
+    return [names[i:i + NAMES_A_CALL] for i in range(0, len(names), NAMES_A_CALL)]
+
+
+def names_prompt(names: list[str], families: list[str]) -> str:
+    """One call's prompt: a later call of a long vocabulary is told the families the earlier ones used, since a family
+    groups names across the whole video."""
+    earlier = ("\n\nFamilies already used for this video's other names (use one of these where it fits, exactly as "
+               "written; make a new family only when none does):\n" + "\n".join(families)) if families else ""
+    return NAMES_INSTRUCTIONS + earlier + "\n\nNames:\n" + "\n".join(names)
 
 
 def reply_json(response):
@@ -209,8 +230,14 @@ class Haiku:
         return self.ask([jpeg_block(b) for b in images] + [{"type": "text", "text": prompt}], VOCAB_SCHEMA)["objects"]
 
     def name_classes(self, names: list[str]) -> list[dict]:
-        text = NAMES_INSTRUCTIONS + "\n\nNames:\n" + "\n".join(names)
-        return self.ask([{"type": "text", "text": text}], NAMES_SCHEMA, max_tokens=name_classes_max_tokens(len(names)))["names"]
+        answer, families = [], []
+        for batch in name_batches(names):
+            got = self.ask([{"type": "text", "text": names_prompt(batch, families)}], NAMES_SCHEMA,
+                           max_tokens=name_classes_max_tokens(len(batch)))["names"]
+            answer += got
+            # once each, as linking.check_classes compares them: whatever their case and the space around them
+            families += [f for f in dict.fromkeys(e["family"].strip().lower() for e in got) if f not in families]
+        return answer
 
     def check_crops(self, label: str, strips: list[bytes]) -> list[dict]:
         """strips: each track's crop-check image as JPEG (jpeg(), made by the track step)."""

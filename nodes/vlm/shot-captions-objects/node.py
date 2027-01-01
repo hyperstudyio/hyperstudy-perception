@@ -4,7 +4,7 @@ as the vocabulary the objects' track step reads (run-anywhere 1b, B; A is vision
 Each shot's captions call (captioning.run) also returns `objects`: up to 8 names, under the names step's rules (haiku.py's
 VOCAB_RULES, told the names used in earlier shots), cleaned and split as that step does (linking.clean_names,
 garments.session_names). The captions' keyframes have the faces boxed and labelled; the names are of the things in
-them, never the boxes. Then one call (Haiku 5.5, as the names step) classes the clip's names (haiku.name_classes), and
+them, never the boxes. Then Haiku 5.5, as the names step, classes the clip's names (haiku.name_classes: one call for 400 names or fewer), and
 the vocabulary is written as the names step writes it (vocabulary.document), with the captions' model as its namer.
 """
 
