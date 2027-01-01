@@ -5,8 +5,8 @@ import sizing
 
 
 def test_the_sizes_depend_on_the_frame_and_the_kind_of_device_alone():
-    assert sizing.frames("cuda", 1920, 1080, 32) == 32        # 10.6 GB of a 24 GB card's 20.4
-    assert sizing.frames("cuda", 3840, 2160, 32) == 15        # 4K: 41 GB at 32
+    assert sizing.frames("cuda", 1920, 1080, 32) == 32        # 10.6 GB of a 24 GB card's 19.3
+    assert sizing.frames("cuda", 3840, 2160, 32) == 14        # 4K: 41 GB at 32
     assert sizing.frames("cuda", 1920, 1080, 8) == 8          # never above the setting
     assert sizing.frames("mps", 1920, 1080, 32) == 12         # a 16 GB Mac: 16.3 GB at 32
     assert sizing.frames("mps", 7680, 4320, 32) == 1          # not one fits: one is tried, and the node says what it needs
@@ -22,3 +22,11 @@ def test_what_the_sizes_need_fits_the_device_they_are_chosen_for():
             need = sizing.needs_gb(device, w, h, sizing.frames(device, w, h, 32), sizing.faces(device))
             assert need <= sizing.SIZED_FOR_GB[device] * GPU_HEADROOM
     assert round(sizing.needs_gb("cuda", 1920, 1080, 32, 256), 1) == 10.7 and sizing.needs_gb("cpu", 1920, 1080, 32, 256) is None
+
+
+def test_the_least_card_of_a_pod_takes_a_4k_video():
+    """An RTX PRO 4000 (23.43 GB, 0.7 of it the CUDA context): what Node.gpu_budget() gives there holds the sizes."""
+    from perception_node import CUDA_OVERHEAD_GB, GPU_HEADROOM
+    budget = (23.43 - CUDA_OVERHEAD_GB) * GPU_HEADROOM       # min(given, free + reserved) * GPU_HEADROOM, in GB
+    for w, h in ((1920, 1080), (3840, 2160)):
+        assert sizing.needs_gb("cuda", w, h, sizing.frames("cuda", w, h, 32), sizing.faces("cuda")) <= budget

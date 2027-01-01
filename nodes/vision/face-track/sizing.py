@@ -26,15 +26,16 @@ same 1080p frames: action units by 0.0006 at the median and 0.02 at the 99th per
 
 from __future__ import annotations
 
-from perception_node import GB, GPU_HEADROOM, fit
+from perception_node import CUDA_OVERHEAD_GB, GB, GPU_HEADROOM, fit
 
 # per device: what the models hold with nothing in them, a megapixel of one frame in a batch, one face in a pass
 COSTS_GB = {"cuda": {"fixed": 0.44, "megapixel": 0.154, "face": 0.0164},
             "mps": {"fixed": 1.4, "megapixel": 0.30, "face": 0.031}}
 MOST_FACES = 256   # faces in one pass where memory allows: 4.2 GB on CUDA, 7.9 GB on MPS
-# the least device the sizes are chosen for, GB it can give: the least card of a whole run's pod (pod_run.MIN_VRAM_GB),
-# and what Metal recommends a process keeps to on a 16 GB Mac
-SIZED_FOR_GB = {"cuda": 24.0, "mps": 10.7}
+# the least device the sizes are chosen for, GB it can give a process: the least card of a whole run's pod
+# (pod_run.MIN_VRAM_GB: an RTX PRO 4000 reports 23.43, less its CUDA context, CUDA_OVERHEAD_GB), and what Metal
+# recommends a process keeps to on a 16 GB Mac. What Node.gpu_budget() measures there, before its headroom.
+SIZED_FOR_GB = {"cuda": 23.43 - CUDA_OVERHEAD_GB, "mps": 10.7}
 
 
 def _budget(device: str) -> float | None:
