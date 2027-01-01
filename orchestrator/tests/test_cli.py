@@ -129,6 +129,28 @@ def test_a_run_that_stopped_short_is_carried_on_from_where_it_stopped(home, caps
     assert lines(capsys)[0]["type"] == "error"
 
 
+def test_a_dry_run_of_continue_plans_the_runs_own_graph_and_does_nothing(home, capsys):
+    """The app checks what the steps left would send before it continues a run: against the run's own graph, as the
+    store has it, with the finished steps marked done. Nothing is changed by asking."""
+    from perception.store import Store
+    g = graph(home, [work("a", home), work("b", home, a="$nodes.a.out", fail="input", fail_until=1)])
+    assert cli("run", str(g)) == 1
+    run = lines(capsys)[0]["run"]
+    g.unlink()                                             # the graph's file is gone: the run's own is what is planned
+    assert cli("continue", run, "--dry-run") == 0
+    [plan] = lines(capsys)
+    assert plan["type"] == "plan" and plan["ok"] and (plan["run"], plan["status"]) == (run, "failed")
+    assert {n["id"]: n["done"] for n in plan["nodes"]} == {"a": True, "b": False}
+    assert all("uploads" in n for n in plan["nodes"])
+    db = Store(home / "home").db
+    assert db.execute("SELECT status FROM runs WHERE id=?", (run,)).fetchone()[0] == "failed"
+    assert db.execute("SELECT state FROM tasks WHERE run_id=? AND node_id='b'", (run,)).fetchone()[0] == "failed"
+    assert cli("continue", run) == 0 and lines(capsys)[-1]["status"] == "succeeded"
+    assert cli("continue", run, "--dry-run") == 1          # finished: nothing to continue
+    [plan] = lines(capsys)
+    assert not plan["ok"] and plan["status"] == "succeeded"
+
+
 def test_a_canceled_run_is_carried_on_too(home, capsys):
     from perception.store import Store
     g = graph(home, [work("a", home), work("b", home, a="$nodes.a.out", fail="input", fail_until=1)])
