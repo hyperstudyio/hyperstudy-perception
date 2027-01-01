@@ -19,7 +19,7 @@ resources: {cpu_cores: 1, memory_gb: 1, gpu: none}
 # and the names used in earlier shots. No data from the faces or bodies layers is sent.
 privacy: {external_upload: [frames, faces]}
 secrets: [ANTHROPIC_API_KEY]
-# Upper estimate per minute of video: a call per shot and one for the name classes. About $0.006 for a 2-minute clip of
+# Upper estimate per minute of video: a call per shot and the name classes' (one call for 400 names). About $0.006 for a 2-minute clip of
 # 44 shots (RUN_ANYWHERE_PLAN.md 1b, an estimate from 1.1.0's measured total), so $0.003 a minute; this is about three
 # times that, for clips cut faster than OOO. With the objects step's $0.04 it is 1.1.0's $0.05.
 cost: {usd: 0.01, per: minute, input: media}
