@@ -5,6 +5,8 @@ import math
 
 import pytest
 
+import face_detail as _fd
+
 from face_detail import (ANGLES, EMBEDDING, EMBEDDING_DIGITS, EMBEDDINGS_FILE, EMOTIONS, FIELDS, FILE, LANDMARKS, MESH,
                          MESH_FILE, MESH_LAYOUT, OTHER, au_names, embedding_sample, embeddings_file, embeddings_reference,
                          mesh_file, mesh_reference, mesh_sample, missing_columns, reference, side_file)
@@ -204,3 +206,13 @@ def test_rows_taken_for_the_side_files_do_not_each_keep_a_copy_of_every_row():
     held = sum(behind.values()) + sum(r.to_numpy().nbytes for r in kept if r.to_numpy().base is None)
     assert held <= rows * len(columns) * 4                            # every row kept: one table's worth, not rows of them
     assert kept[7][columns[2]] == table.loc[107, columns[2]] and kept[7].tolist() == table.loc[107, columns].tolist()
+
+
+def test_a_side_file_written_a_track_at_a_time_is_the_bytes_of_the_whole_document(tmp_path):
+    tracks = [[(0.0, [0.1] * _fd.EMBEDDING_DIMS), (0.125, [0.25] * _fd.EMBEDDING_DIMS)], [], [(3.0, [-1.0] * _fd.EMBEDDING_DIMS)]]
+    whole = json.dumps(_fd.embeddings_file(tracks), separators=(",", ":"))
+    _fd.write(tmp_path / "e.json", _fd.embeddings_head(),
+              ([_fd.embedding_sample(t, v) for t, v in rows] for rows in tracks))
+    assert (tmp_path / "e.json").read_text() == whole
+    _fd.write(tmp_path / "none.json", _fd.mesh_head(), iter([]))
+    assert (tmp_path / "none.json").read_text() == json.dumps(_fd.mesh_file([]), separators=(",", ":"))

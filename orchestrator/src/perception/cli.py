@@ -1130,13 +1130,41 @@ def _pod_fetch(args, remote, run_id: str, secrets: dict) -> int:
     """Import a run that ended on its pod, then delete the pod. A fetch that fails leaves the pod for another try until
     its linger window ends."""
     from . import pod_run, remote_run
-    try:
-        _pod_import(args, remote, run_id)
-    except remote_run.RemoteError as e:
-        raise remote_run.RemoteError(*e.problems, f"the pod stays until its linger window ends: `perception remote fetch "
-                                                  f"{pod_run.NAME} {run_id}` tries again") from None
-    _pod_charge(run_id, _pod_delete(args, run_id, secrets), imported=True)
+    with remote_run.importing(run_id):
+        if pod := _pod_ended(run_id):   # the run this command followed was canceled beside it
+            if not pod.get("fetched"):   # a cancel that could not reach the pod deletes it with the run unimported
+                raise remote_run.RemoteError(f"run {run_id}'s pod was deleted by another command before the run was imported: "
+                                             "its results went with it")
+            # where that command put the bundle (a cancel has no --output), not this one's --output: said, as
+            # nothing is written there (review of #64)
+            bundle = home() / "bundles" / run_id
+            bundle = str(bundle) if (bundle / "manifest.json").exists() else None
+            if args.json:
+                emit("pod_deleted", run=run_id, pod=pod.get("id"), deleted=True, cost_usd=pod.get("cost_usd"), may_still_run=None,
+                     bundle=bundle)
+            else:
+                print(f"run {run_id}: its pod was ended already, and the run imported by the command that ended it"
+                      + (f"; bundle in {bundle}" if bundle else "; no bundle (the run did not succeed)")
+                      + (f" (not {args.output}: `perception export {run_id} {args.output}` writes it there)"
+                         if bundle and getattr(args, "output", None) else ""))
+            return 0
+        try:
+            _pod_import(args, remote, run_id)
+        except remote_run.RemoteError as e:
+            raise remote_run.RemoteError(*e.problems, f"the pod stays until its linger window ends: `perception remote fetch "
+                                                      f"{pod_run.NAME} {run_id}` tries again") from None
+        _pod_charge(run_id, _pod_delete(args, run_id, secrets), imported=True)
     return 0
+
+
+def _pod_ended(run_id: str) -> dict | None:
+    """The run's pod, if it is deleted already: what a command finds once it holds the run (importing) when another
+    ended the pod while it waited (`remote cancel` beside the `remote run` following the run, in either order). Nothing
+    is left for it to ask the pod, import or delete."""
+    from . import remote_run
+    rec = remote_run.record(run_id)
+    pod = (json.loads(rec.read_text()).get("pod") or {}) if rec.exists() else {}
+    return pod if pod.get("deleted") else None
 
 
 def _pod_import(args, remote, run_id: str):
@@ -1179,20 +1207,29 @@ def _pod_cancel(args, remote, run_id: str, why: str | None = None) -> int:
     from . import remote_run
     from .remote_driver import Unreachable
     problems, imported = [], False
-    try:
-        got = remote.call("cancel", run_id)
-        if args.json:
-            emit("canceled", run=run_id, host=remote.host.name, canceled=got["canceled"], status=got["status"])
-        else:
-            print(f"run {run_id}: canceled on its pod" if got["canceled"] else shown(f"run {run_id} had ended on its pod: {got['status']}"))
-        _pod_import(args, remote, run_id)
-        imported = True
-    except (remote_run.RemoteError, Unreachable) as e:
-        problems.append(f"the pod could not be asked ({'; '.join(e.problems) if isinstance(e, remote_run.RemoteError) else e}): "
-                        "deleting it ended the run, and what the run spent there is not known here")
-    finally:
-        pod = _pod_delete(args, run_id, load_secrets())
-    _pod_charge(run_id, pod, imported)
+    with remote_run.importing(run_id):   # not beside the import of a command following the run
+        if pod := _pod_ended(run_id):   # fetched and deleted while this command waited: as cmd_remote says of one
+            said = (f"run {run_id}'s pod was deleted" + (" after its run was fetched" if pod.get("fetched") else "")
+                    + f" (it cost about ${pod.get('cost_usd', 0):.2f})")
+            if args.json:
+                emit("error", problems=[said])
+            else:
+                print("perception remote: " + shown(said), file=sys.stderr)
+            return 1
+        try:
+            got = remote.call("cancel", run_id)
+            if args.json:
+                emit("canceled", run=run_id, host=remote.host.name, canceled=got["canceled"], status=got["status"])
+            else:
+                print(f"run {run_id}: canceled on its pod" if got["canceled"] else shown(f"run {run_id} had ended on its pod: {got['status']}"))
+            _pod_import(args, remote, run_id)
+            imported = True
+        except (remote_run.RemoteError, Unreachable) as e:
+            problems.append(f"the pod could not be asked ({'; '.join(e.problems) if isinstance(e, remote_run.RemoteError) else e}): "
+                            "deleting it ended the run, and what the run spent there is not known here")
+        finally:
+            pod = _pod_delete(args, run_id, load_secrets())
+        _pod_charge(run_id, pod, imported)   # the record's last write, before a command that waited reads it
     if why:
         problems = [why, *problems] if problems else [f"{why}: it was canceled there, imported and its pod deleted"]
     if problems:

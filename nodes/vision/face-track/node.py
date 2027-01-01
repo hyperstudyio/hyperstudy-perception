@@ -139,18 +139,19 @@ with Node() as node:
     crops_s = round(time.time() - t0, 1)
 
     detail_columns = face_detail.LANDMARKS + aus + face_detail.EMOTIONS + face_detail.OTHER
+    # each group of columns picked once, then a row at a time (face_detail.picked: why not both at once); each side
+    # file written a track at a time (face_detail.write)
+    detail_rows, mesh_rows = face_detail.picked(fex, detail_columns), face_detail.picked(fex, face_detail.MESH)
     try:
-        # each group of columns picked once, then a row at a time (face_detail.picked: why not both at once)
-        detail_rows, mesh_rows = face_detail.picked(fex, detail_columns), face_detail.picked(fex, face_detail.MESH)
-        detail = face_detail.side_file([[(r["t"], detail_rows.loc[r["index"]]) for r in t["rows"]] for t in tracks], aus)
-        mesh = face_detail.mesh_file([[(r["t"], mesh_rows.loc[r["index"]].tolist()) for r in t["rows"]] for t in tracks])
+        face_detail.write(node.path("detail", "faces_detail.json"), face_detail.head(aus),
+                          ([face_detail.sample(r["t"], detail_rows.loc[r["index"]], aus) for r in t["rows"]] for t in tracks))
+        face_detail.write(node.path("mesh", "faces_mesh.json"), face_detail.mesh_head(),
+                          ([face_detail.mesh_sample(r["t"], mesh_rows.loc[r["index"]].tolist()) for r in t["rows"]] for t in tracks))
         # the vectors tracking.py clustered on (detection_rows read them from py-feat's Identity_1 ... Identity_512)
-        embeddings = face_detail.embeddings_file([[(r["t"], r["embedding"].tolist()) for r in t["rows"]] for t in tracks])
+        face_detail.write(node.path("embeddings", "faces_embeddings.json"), face_detail.embeddings_head(),
+                          ([face_detail.embedding_sample(r["t"], r["embedding"].tolist()) for r in t["rows"]] for t in tracks))
     except ValueError as e:   # a value JSON cannot hold (NaN)
         raise NodeError("internal", str(e)) from None
-    node.write_json("detail", "faces_detail.json", detail)
-    node.write_json("mesh", "faces_mesh.json", mesh)
-    node.write_json("embeddings", "faces_embeddings.json", embeddings)
 
     # the raw side files (pyfeat_raw.py): a row per track sample, in time order and then track order; a row per face in
     # no track, in py-feat's order

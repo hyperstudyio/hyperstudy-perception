@@ -88,7 +88,7 @@ nodes:
   # how each utterance is said: Praat's measures against its speaker's pitch range (the speakers layer names the speaker)
   # and the Odyssey baseline's arousal, dominance and valence, all on this machine
   - id: prosody
-    uses: audio.prosody@1.1.0
+    uses: audio.prosody@1.2.0
     inputs: {audio: $nodes.decode.audio, transcript: $nodes.diarize.transcript, speakers: $nodes.speakers.speakers}
   # the delivery in words and tags, by gpt-audio-1.5 (each utterance's audio with 1 s of context, and its transcript
   # lines, go to OpenAI: OPENAI_API_KEY), written into the prosody layer. Its own node, so prosody runs without uploads

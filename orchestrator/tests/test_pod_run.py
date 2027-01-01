@@ -577,3 +577,74 @@ def test_a_record_naming_a_gpu_the_list_no_longer_has_still_gives_a_spec():
     assert gone not in pod_run.GPUS
     assert pod_run.spec(3600, [gone, "NVIDIA A40"])["gpus"] == ["NVIDIA A40"]
     assert pod_run.spec(3600, [gone])["gpus"] == list(pod_run.GPUS)
+
+
+def test_a_command_following_a_run_another_command_ended_does_not_import_it_again(tmp_path, runpod, capsys):
+    """`remote cancel` beside the `remote run` following the run: each found no such run in this store and each
+    inserted it (run 97080b). The follower waits for the cancel, and then finds the pod ended."""
+    import argparse
+    from perception import cli
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, [work(tmp_path, "a", sleep=30)])),
+                           "--allow-uploads", "--max-cost-usd", "5", "--detach")
+    run = of(out, "run.created")[0]["run"]
+    code, out = perception(capsys, "remote", "cancel", "runpod", run)
+    assert code == 0 and record_of(run)["pod"]["deleted"]
+    assert cli._pod_fetch(argparse.Namespace(json=True), None, run, {}) == 0   # no pod is asked: there is none
+    said = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["type"] for e in said] == ["pod_deleted"] and said[0]["deleted"]
+    assert said[0]["bundle"] is None   # a canceled run has none; one that succeeded is where the cancel put it
+    assert cli._pod_fetch(argparse.Namespace(json=False, output=str(tmp_path / "x")), None, run, {}) == 0
+    assert "no bundle" in capsys.readouterr().out and not (tmp_path / "x").exists()
+
+
+def test_a_cancel_that_waited_for_the_run_to_be_fetched_finds_its_pod_ended(tmp_path, runpod, capsys):
+    """The other order: the command following the run imports it and deletes its pod first. The cancel asks no pod
+    (there is none), and says what `remote cancel` says of a run fetched before it was asked, not that the run's
+    spend is unknown."""
+    import argparse
+    from perception import cli
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, [work(tmp_path, "a")])),
+                           "--allow-uploads", "--max-cost-usd", "5")
+    assert code == 0, out
+    run = of(out, "run.created")[0]["run"]
+    assert record_of(run)["pod"]["deleted"] and record_of(run)["pod"]["fetched"]
+    code, out = perception(capsys, "remote", "cancel", "runpod", run)
+    asked = of(out, "error")[0]["problems"]
+    assert cli._pod_cancel(argparse.Namespace(json=True), None, run) == 1   # past cmd_remote's own look at the record
+    said = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["type"] for e in said] == ["error"] and said[0]["problems"] == asked and "after its run was fetched" in asked[0]
+
+
+def test_one_command_at_a_time_imports_a_run(tmp_path, runpod):
+    import subprocess, sys, time
+    from perception import remote_run
+    held = tmp_path / "held"
+    other = subprocess.Popen([sys.executable, "-c", "import sys, time; from pathlib import Path\n"
+                              "from perception import remote_run\n"
+                              "with remote_run.importing('r1'):\n"
+                              "    Path(sys.argv[1]).write_text('x'); time.sleep(1.5); Path(sys.argv[1]).unlink()", str(held)])
+    try:
+        while not held.exists():
+            assert other.poll() is None
+            time.sleep(0.02)
+        with remote_run.importing("r2"):   # another run's import does not wait
+            assert held.exists()
+        with remote_run.importing("r1"):
+            assert not held.exists()       # waited for the other command
+            with remote_run.importing("r1"):   # held again by the command that holds it
+                pass
+    finally:
+        other.wait()
+
+
+def test_a_command_following_a_run_whose_pod_went_unimported_does_not_say_it_ended_well(tmp_path, runpod, capsys):
+    """A cancel that could not reach the pod deletes it with the run still there: the command following the run, which
+    waited, says the results are gone (review of #64), not that all is well."""
+    import argparse
+    from perception import cli
+    run = detached(tmp_path, capsys)
+    (tmp_path / "host" / "unreachable").touch()
+    code, out = perception(capsys, "remote", "cancel", "runpod", run)
+    assert code == 1 and record_of(run)["pod"]["deleted"] and not record_of(run)["pod"].get("fetched")
+    with pytest.raises(remote_run.RemoteError, match="before the run was imported"):
+        cli._pod_fetch(argparse.Namespace(json=True), None, run, {})

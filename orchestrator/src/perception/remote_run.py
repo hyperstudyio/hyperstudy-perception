@@ -63,6 +63,7 @@ here finds them cached.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -646,10 +647,43 @@ def checked(dump: dict, run: str, graph: Graph) -> dict:
     return {"run": {**run_row, "status": r["status"]}, "tasks": tasks, "logs": logs, "events": events}
 
 
+_importing: set[str] = set()   # the runs this process holds `importing` for
+
+
+@contextlib.contextmanager
+def importing(run: str):
+    """One command at a time imports a run, or ends its pod: an import reads this store and the run's record, fetches
+    for minutes, then writes both, so two at once (`remote cancel` beside the `remote run` that follows it) each found
+    no such run here and each inserted it. The second waits, and then reads what the first left. Held again by the
+    command that holds it without waiting (a pod's import inside its cancel)."""
+    try:
+        import fcntl
+    except ImportError:   # Windows: no flock; a single user's own commands
+        fcntl = None
+    if fcntl is None or run in _importing:
+        yield
+        return
+    path = record(run).with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _importing.add(run)
+        yield
+    finally:
+        _importing.discard(run)
+        os.close(fd)
+
+
 def fetch(remote: Remote, run: str, output: Path) -> dict:
     """The run's bundle, exported there, into `output`, and the run imported into this machine's store (module
     docstring). What was imported. Only a run this machine started there: its record holds the graph and inputs that the
-    host's answer is checked against."""
+    host's answer is checked against. One import of a run at a time (importing)."""
+    with importing(run):
+        return _fetch(remote, run, output)
+
+
+def _fetch(remote: Remote, run: str, output: Path) -> dict:
     from .manifests import Registry
     from .ir import GraphError, compile_graph
     mine = json.loads(record(run).read_text()) if record(run).exists() else {}
