@@ -990,7 +990,8 @@ def import_run(store: Store, host: Host, run_id: str, graph: Graph, mine: dict, 
         # the attempt an import gave them, and a fetch of the run as it ended on the host would end them, and the run,
         # again (review of #67). Read in the transaction that writes: a continue beside this is before it or after.
         # (The run's own column, which only `continue` here sets: never an event, which a host's run brings its own of)
-        if local and db.execute("SELECT continued_here FROM runs WHERE id=?", (run_id,)).fetchone()["continued_here"]:
+        own = bool(local and db.execute("SELECT continued_here FROM runs WHERE id=?", (run_id,)).fetchone()["continued_here"])
+        if own:
             rerun_here = set(dump["tasks"])
         if not local:
             db.execute("INSERT INTO runs (id, pipeline, graph, graph_path, inputs, status, created_at, finished_at, max_cost_usd, spent_usd, allow_uploads) "
@@ -1050,7 +1051,9 @@ def import_run(store: Store, host: Host, run_id: str, graph: Graph, mine: dict, 
             db.execute("INSERT OR IGNORE INTO artifacts VALUES (?,?,?,?,?)", (a.hash, a.shape, a.type, size, time.time()))
         after = mine.get("imported_events", 0)
         for e in dump["events"]:
-            if e["id"] > after:
+            # (nor its events, once the run is this store's own: what the host did with it since is another
+            # execution's, and a `continue` still following the run here would say it as this one's)
+            if e["id"] > after and not own:
                 db.execute("INSERT INTO events (run_id, node_id, at, kind, message) VALUES (?,?,?,?,?)",
                            (run_id, e["node_id"], e["at"], e["kind"], e["message"]))
                 after = e["id"]

@@ -1292,9 +1292,14 @@ def test_a_run_carried_on_here_is_left_as_it_is_by_a_later_fetch(tmp_path, lab, 
                     tuple(store.db.execute("SELECT status, spent_usd FROM runs WHERE id=?", (run,)).fetchone()))
     before = look()
     assert before == ({"a": "succeeded", "b": "pending", "c": "pending"}, ("running", 1.5))
+    continued = store.events(run)[-1]["id"]
+    there = Store(host_root(lab) / "coordinator")                            # and what the host says of it since
+    there.db.execute("INSERT INTO events (run_id, node_id, at, kind, message) VALUES (?,?,?,?,?)", (run, None, time.time(), "run.failed", "there"))
+    there.db.commit()
     code, out = perception(capsys, "remote", "fetch", "lab", run)            # the app's listing, or the user, again
     assert not of(out, "error"), out
     assert look() == before
+    assert [e["kind"] for e in store.events(run) if e["id"] > continued] == ["run.imported"]   # this store's own word
     # nor is it the host's to resume: it would spend there too, under the whole cap, and nothing of it be imported
     sent = len(starts(tmp_path))
     code, out = perception(capsys, "remote", "run", "lab", str(graph), "--allow-uploads", "--run-id", run)
