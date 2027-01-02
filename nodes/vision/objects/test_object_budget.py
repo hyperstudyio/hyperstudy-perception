@@ -11,7 +11,7 @@ import pytest
 
 from budget import GB, segment_bytes, shot_frame_count, too_long
 from conftest import level
-from haiku import (MAX_OBJECTS, PRICE_PER_MTOK, NAME_TOKENS, NAMES_A_CALL, NAMES_INSTRUCTIONS, Haiku, name_batches, name_classes_max_tokens,
+from haiku import (MAX_OBJECTS, PRICE_PER_MTOK, NAME_TOKENS, NAMES_A_CALL, NAMES_ASKS, NAMES_INSTRUCTIONS, Haiku, name_batches, name_classes_max_tokens,
                    reply_json)
 from perception_node import NodeError
 from shot_frames import shot_frames
@@ -114,7 +114,9 @@ def test_the_steps_estimates_reserve_what_the_name_calls_can_cost():
     manifest = (Path(__file__).resolve().parents[2] / "vlm" / "shot-captions-objects" / "manifest.yaml").read_text()
     # a shot's names at most and its share of each call's first 4000 tokens, unrounded (review of #65: spent rounds
     # to 4 places, which the share alone is under)
-    a_shot = (MAX_OBJECTS * NAME_TOKENS + 4000 * MAX_OBJECTS / NAMES_A_CALL) * PRICE_PER_MTOK[1] / 1e6
+    # NAMES_ASKS times: names a reply leaves out are asked for again, each call under the ceiling of the names it asks
+    # (review of #69). A full batch's: a short clip's calls each have 4000 tokens no shot's share covers
+    a_shot = NAMES_ASKS * (MAX_OBJECTS * NAME_TOKENS + 4000 * MAX_OBJECTS / NAMES_A_CALL) * PRICE_PER_MTOK[1] / 1e6
     captions = float(re.search(r"^cost: \{usd: \{claude-haiku-5-5: ([0-9.]+),", manifest, re.M).group(1))
     assert 0.003 + a_shot <= captions
     assert name_classes_max_tokens(NAMES_A_CALL) >= 2 * 19127   # twice what a call of 400 names was measured to take
@@ -182,3 +184,66 @@ def test_only_the_frames_asked_for_are_kept(clip):
     assert times == [0.5, 0.667, 0.833, 1.0, 1.167, 1.333]
     assert [f is None for f in frames] == [True, False, True, True, True, False]
     assert int(np.argmin([abs(float(frames[1].mean()) - level(i)) for i in range(20)])) == 7
+
+
+def test_names_a_reply_leaves_out_are_asked_for_again_and_what_it_answered_stands(tmp_path, monkeypatch):
+    """A 45-minute video's names came back without one of them ("paper bag"), which failed the whole captions step
+    after every shot was captioned and paid for. Made-up names; the real ask and keeper, a stand-in client."""
+    import sys
+    import types
+    from perception_node import Node
+    sdk = types.ModuleType("anthropic")   # the SDK's errors, as ask names them: the step tests run without it
+    for name in ("RateLimitError", "InternalServerError", "APIConnectionError", "AuthenticationError"):
+        setattr(sdk, name, type(name, (Exception,), {}))
+    monkeypatch.setitem(sys.modules, "anthropic", sdk)
+    node = Node.__new__(Node)
+    node.request, node._replies_from = {"keep_dir": str(tmp_path / "kept")}, set()
+    sent = []
+
+    def client(skips):
+        def create(**request):
+            names = request["messages"][0]["content"][0]["text"].split("\n\nNames:\n")[1].split("\n")
+            sent.append(names)
+            entry = lambda n, family="things": {"name": f" {n.title()} ", "family": family, "kind": "individual", "worn": False}
+            skip = skips.pop(0) if skips else []
+            if skip == "not json":
+                return types.SimpleNamespace(usage=types.SimpleNamespace(input_tokens=1, output_tokens=1), stop_reason="end_turn",
+                                             content=[types.SimpleNamespace(type="text", text="{")])
+            # also an entry nobody asked for, and a second one for a name: neither is used
+            reply = [entry(n) for n in names if n not in skip] + [entry("unasked")] + [entry(n, "second") for n in names[:1] if n not in skip]
+            return types.SimpleNamespace(usage=types.SimpleNamespace(input_tokens=1, output_tokens=1), stop_reason="end_turn",
+                                         content=[types.SimpleNamespace(type="text", text=json.dumps({"names": reply}))])
+        return types.SimpleNamespace(messages=types.SimpleNamespace(create=create))
+
+    def haiku(skips):
+        h = Haiku.__new__(Haiku)
+        h.keeper, h.spend, h.client = node, lambda i, o: None, client(skips)
+        return h
+
+    names = ["mug", "paper bag", "ramp"]
+    # it never answers "paper bag": the step fails saying what the second reply answered instead, having kept only
+    # the reply that answered something
+    with pytest.raises(ValueError, match=r"answered none of \['paper bag'\]: it answered \['unasked'\]"):
+        haiku([["paper bag"]] * NAMES_ASKS).name_classes(names)
+    assert sent == [names, ["paper bag"]] and len(list((tmp_path / "kept").glob("*.json"))) == 1
+    # a second reply that answers some of what was left, but not all: the batch's calls are spent, and that reply is
+    # not kept either, so the next attempt asks its question again
+    sent.clear()
+    before = len(list((tmp_path / "kept").glob("*.json")))
+    with pytest.raises(ValueError, match=r"missing \['lamp'\] after 2 calls"):
+        haiku([["kettle", "lamp"], ["lamp"]]).name_classes(["jug", "kettle", "lamp"])
+    assert sent == [["jug", "kettle", "lamp"], ["kettle", "lamp"]]
+    assert len(list((tmp_path / "kept").glob("*.json"))) == before + 1   # the first reply only
+    sent.clear()
+    assert len(haiku([]).name_classes(["jug", "kettle", "lamp"])) == 3 and sent == [["kettle", "lamp"]]
+    # the next attempt: the first reply is the one kept (no call), and the name left out is asked for in a new call
+    sent.clear()
+    answer = haiku([]).name_classes(names)
+    assert sent == [["paper bag"]]
+    assert [e["name"].strip().lower() for e in answer] == names and [e["family"] for e in answer] == ["things"] * 3
+    assert len(list((tmp_path / "kept").glob("*.json"))) == 4   # two replies a batch of names, this one's and jug's
+    # a reply that is not JSON is not a reply that left names out: the step fails on it, once, saying so (review of #69)
+    sent.clear()
+    with pytest.raises(json.JSONDecodeError):
+        haiku(["not json"]).name_classes(["kettle", "lamp"])
+    assert len(sent) == 1
