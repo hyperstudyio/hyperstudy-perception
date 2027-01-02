@@ -11,7 +11,7 @@ import pytest
 
 from budget import GB, segment_bytes, shot_frame_count, too_long
 from conftest import level
-from haiku import (MAX_OBJECTS, PRICE_PER_MTOK, NAME_TOKENS, NAMES_A_CALL, NAMES_INSTRUCTIONS, Haiku, name_batches, name_classes_max_tokens,
+from haiku import (MAX_OBJECTS, PRICE_PER_MTOK, NAME_TOKENS, NAMES_A_CALL, NAMES_ASKS, NAMES_INSTRUCTIONS, Haiku, name_batches, name_classes_max_tokens,
                    reply_json)
 from perception_node import NodeError
 from shot_frames import shot_frames
@@ -182,3 +182,32 @@ def test_only_the_frames_asked_for_are_kept(clip):
     assert times == [0.5, 0.667, 0.833, 1.0, 1.167, 1.333]
     assert [f is None for f in frames] == [True, False, True, True, True, False]
     assert int(np.argmin([abs(float(frames[1].mean()) - level(i)) for i in range(20)])) == 7
+
+
+def test_names_a_reply_leaves_out_are_asked_for_again_and_what_it_answered_stands():
+    """A 45-minute video's names came back without one of them ("paper bag"), which failed the whole captions step
+    after every shot was captioned and paid for. Made-up names."""
+    asked = []
+
+    class Stub(Haiku):
+        def __init__(self, skips):
+            self.skips = skips
+
+        def ask(self, content, schema, max_tokens=0, accept=None):
+            text = content[0]["text"]
+            names = text.split("\n\nNames:\n")[1].split("\n")
+            asked.append((text, names))
+            entry = lambda n, family="things": {"name": f" {n.title()} ", "family": family, "kind": "individual", "worn": False}
+            skip = self.skips.pop(0) if self.skips else []
+            # also an entry nobody asked for, and a second one for a name: neither is used
+            return {"names": [entry(n) for n in names if n not in skip] + [entry("unasked")] + [entry(n, "second") for n in names[:1] if n not in skip]}
+
+    names = ["mug", "paper bag", "ramp"]
+    answer = Stub([["paper bag"]]).name_classes(names)
+    assert [e["name"].strip().lower() for e in answer] == names and [e["family"] for e in answer] == ["things"] * 3
+    assert [a[1] for a in asked] == [names, ["paper bag"]]
+    assert asked[1][0].split("\n\nNames:\n")[0].endswith("\nthings")   # told the families the first reply used
+    asked.clear()
+    with pytest.raises(ValueError, match=r"missing \['paper bag'\] after 3 calls"):
+        Stub([["paper bag"]] * NAMES_ASKS).name_classes(names)
+    assert len(asked) == NAMES_ASKS

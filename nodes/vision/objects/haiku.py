@@ -161,6 +161,7 @@ def spent(tokens_in: int, tokens_out: int) -> float:
 
 
 NAMES_A_CALL = 400   # names classed in one call: a reply's length is bounded, whatever the video's length
+NAMES_ASKS = 3       # calls for one batch of names: the first, and two for the names a reply left out
 NAME_TOKENS = 100    # a name's share of its call's ceiling: its entry (~25 tokens) and the thinking spent on it
 
 
@@ -270,14 +271,30 @@ class Haiku:
         return self.ask([jpeg_block(b) for b in images] + [{"type": "text", "text": prompt}], VOCAB_SCHEMA)["objects"]
 
     def name_classes(self, names: list[str]) -> list[dict]:
+        """Each name's entry, in the names' order. A reply may leave names out (one of a 45-minute video's, "paper
+        bag", 2027-01-02: the whole step failed on it, after every shot was captioned): what it did answer stands, and
+        the names it left out are asked for again, NAMES_ASKS times at most, each call told the families so far. An
+        entry for a name that was not asked for, or a second one for the same name, is not used."""
         answer, families = [], []
         for batch in name_batches(names):
-            got = self.ask([{"type": "text", "text": names_prompt(batch, families)}], NAMES_SCHEMA,
-                           max_tokens=name_classes_max_tokens(len(batch)),
-                           accept=lambda reply, batch=batch: check_classes(batch, reply["names"]))["names"]
-            answer += got
-            # once each, as linking.check_classes compares them: whatever their case and the space around them
-            families += [f for f in dict.fromkeys(e["family"].strip().lower() for e in got) if f not in families]
+            got, left = {}, batch
+            for _ in range(NAMES_ASKS):
+                reply = self.ask([{"type": "text", "text": names_prompt(left, families)}], NAMES_SCHEMA,
+                                 max_tokens=name_classes_max_tokens(len(left)))["names"]
+                new = {}
+                for e in reply:   # compared as check_classes compares them: whatever their case and the space around
+                    name = e["name"].strip().lower()
+                    if name in left and name not in new:
+                        new[name] = e
+                got.update(new)
+                families += [f for f in dict.fromkeys(e["family"].strip().lower() for e in new.values()) if f not in families]
+                left = [n for n in left if n not in got]
+                if not left:
+                    break
+            else:
+                raise ValueError(f"name classification does not match the vocabulary: missing {sorted(left)} "
+                                 f"after {NAMES_ASKS} calls")
+            answer += [got[n] for n in batch]
         return answer
 
     def check_crops(self, label: str, strips: list[bytes]) -> list[dict]:
