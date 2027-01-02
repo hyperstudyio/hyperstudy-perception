@@ -46,6 +46,10 @@ class LaunchFailed(Exception):
     """The cloud machine did not start (no capacity, a setup that failed or hung): worth another attempt."""
 
 
+class NoneFree(LaunchFailed):
+    """RunPod has none of the GPUs asked for free, and no pod was made: one may be free a minute later."""
+
+
 def say(msg: str, log=None):
     print(f"[remote] {msg}", file=log or sys.stdout, flush=True)
 
@@ -139,7 +143,7 @@ class PodSession:
         if pod is None and not capacity:
             raise Refused("internal", f"RunPod refused to create the pod ({none_free})")
         if pod is None:
-            raise LaunchFailed(f"RunPod has none of the {len(c['gpus'])} GPUs free (the last, {none_free})")
+            raise NoneFree(f"RunPod has none of the {len(c['gpus'])} GPUs free (the last, {none_free})")
         self.pod, self.unknown = pod["id"], False
         if not pod.get("cost"):   # its price is what the reservation is checked against: never assumed
             raise Refused("internal", f"RunPod did not say what pod {self.pod} costs")
