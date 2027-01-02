@@ -18,9 +18,11 @@ account key stays on this machine (it makes and deletes the pod); the run's keys
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -140,11 +142,69 @@ def host(pod: dict, keys: bool) -> PodHost:
                    keys=keys, pod_keys=pod["keys"])
 
 
-def launch(run: str, api, deadline: float, gpus: list[str] | None = None, log=None, waiting=None) -> tuple[PodSession, PodHost, dict]:
+def _starting_lock(run: str):
+    """The lock `starting` holds, taken without waiting: its descriptor, or None when another command holds it. None
+    too where there is no flock (Windows: a single user's own commands), with `held` False."""
+    from .remote_run import record
+    try:
+        import fcntl
+    except ImportError:
+        return None, False
+    path = record(run).with_suffix(".starting")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None, True
+    return fd, False
+
+
+@contextlib.contextmanager
+def starting(run: str):
+    """One command at a time makes a run's pod: from before it asks for one (which may be a wait of hours for a GPU,
+    the run's record holding no pod meanwhile) until the pod is in the record. A start asked again meanwhile (--run-id)
+    is refused: each would make a pod, and the record holds one (review of #70). Gone with its process."""
+    from .remote_run import RemoteError
+    fd, held = _starting_lock(run)
+    if held:
+        raise RemoteError(f"run {run} is being started by another command here (it is waiting for a GPU at RunPod, or "
+                          f"making its pod): `perception remote cancel runpod {run}` ends that")
+    try:
+        _cancel_file(run).unlink(missing_ok=True)   # one left by a cancel that found the command gone
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _cancel_file(run: str) -> Path:
+    from .remote_run import record
+    return record(run).with_suffix(".cancel")
+
+
+def cancel_start(run: str) -> bool:
+    """`remote cancel` of a run whose pod is not made yet: if a command here is starting it (`starting`), it is told to
+    stop (start_canceled, which it reads each second of a wait and once its pod is made). Whether one was."""
+    fd, held = _starting_lock(run)
+    if fd is not None:
+        os.close(fd)
+    if held:
+        _cancel_file(run).touch()
+    return held
+
+
+def start_canceled(run: str) -> bool:
+    return _cancel_file(run).exists()
+
+
+def launch(run: str, api, deadline: float, gpus: list[str] | None = None, log=None, waiting=None, check=None) -> tuple[PodSession, PodHost, dict]:
     """Make the run's pod and check it (PodSession.launch), and remember it in the run's record before anything is sent
     to it. Returns the session (to delete the pod if what follows fails), the pod as a host, and what the record holds.
     While RunPod has none of the GPUs free, it is asked again every GPU_ASK_S for up to GPU_WAIT_S: `waiting` is told
-    each time (the seconds waited so far, and the most it waits)."""
+    each time (the seconds waited so far, and the most it waits), and `check` is called each second of the wait (it
+    raises to end it: no pod exists then)."""
     asked = time.monotonic()
     while True:
         session = PodSession(api, spec(deadline, gpus), keys_folder(run), log=log or sys.stderr)   # its deadline counts from now
@@ -161,7 +221,13 @@ def launch(run: str, api, deadline: float, gpus: list[str] | None = None, log=No
                 "no pod exists, so nothing is spent", log or sys.stderr)
             if waiting:
                 waiting(waited, GPU_WAIT_S)
-            time.sleep(GPU_ASK_S)
+            seconds = max(1, round(GPU_ASK_S))
+            for _ in range(seconds):
+                if check:
+                    check()
+                time.sleep(GPU_ASK_S / seconds)
+            if check:   # before a pod is asked for again
+                check()
 
 
 def _launch(run: str, session: PodSession, deadline: float, gpus: list[str] | None, made_at: float) -> tuple[PodSession, PodHost, dict]:

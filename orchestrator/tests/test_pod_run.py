@@ -798,6 +798,90 @@ def test_a_wait_for_a_gpu_ends_when_what_the_run_was_allowed_is_taken_back(tmp_p
                            "--allow-uploads", "--max-cost-usd", "5")
     assert code == 1 and not of(out, "remote_started")
     assert ("may no longer hold your keys" if change == "keys" else "RunPod was turned off") in of(out, "error")[0]["problems"][0]
-    # the pod made once a GPU was free got nothing and was deleted
-    assert len(of(out, "pod_waiting")) == 1 and of(out, "pod_deleted")[0]["deleted"] and not runpod.pods
+    # found before RunPod was asked again: no pod was made, though a GPU was free by then
+    assert len(of(out, "pod_waiting")) == 1 and not of(out, "pod") and not runpod.pods and len(runpod.bodies) == len(pod_run.GPUS)
     assert not any("rsync" in e or "remote_coordinator" in e for e in events(tmp_path / "host"))
+
+
+def during_the_first_wait(monkeypatch, runpod, do):
+    """RunPod with no GPU free until `do` has run, once, in the first wait (pod_run.GPU_ASK_S is 0.2 s)."""
+    monkeypatch.setattr(pod_run, "GPU_ASK_S", 0.2)
+    runpod.flags.add("no-capacity")
+    real_sleep, done = time.sleep, []
+
+    def sleep(s):
+        if s == 0.2 and not done:
+            done.append(do())
+            runpod.flags.discard("no-capacity")
+        real_sleep(s)
+    monkeypatch.setattr(pod_run.time, "sleep", sleep)
+    return done
+
+
+def waiting_run(tmp_path) -> str:
+    """The run a command here is starting: its record is not written until its pod is made."""
+    [run] = [p.stem for p in (tmp_path / "mac" / "remote").glob("*.starting")]
+    return run
+
+
+def test_a_run_waiting_for_a_gpu_is_canceled_with_no_pod_made(tmp_path, runpod, capsys, monkeypatch):
+    """Review of #70: `remote cancel runpod RUN` found no pod in the run's record and said none was made, and the wait
+    went on to make one."""
+    done = during_the_first_wait(monkeypatch, runpod, lambda: perception(capsys, "remote", "cancel", "runpod", waiting_run(tmp_path)))
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, [work(tmp_path, "a")])),
+                           "--allow-uploads", "--max-cost-usd", "5")
+    [(cancel_code, cancel_out)] = done
+    assert cancel_code == 0 and of(cancel_out, "canceled")[0]["canceled"]
+    assert code == 1 and "was canceled before it started on RunPod" in of(out, "error")[0]["problems"][0]
+    assert not runpod.pods and len(runpod.bodies) == len(pod_run.GPUS) and not of(out, "pod")
+    # nothing is starting it now: a cancel says, as before, that no pod was made
+    code, out = perception(capsys, "remote", "cancel", "runpod", of(cancel_out, "canceled")[0]["run"])
+    assert code == 1 and "made no RunPod pod" in of(out, "error")[0]["problems"][0]
+
+
+def test_a_start_asked_again_while_the_run_waits_for_a_gpu_is_refused_and_one_pod_is_made(tmp_path, runpod, capsys, monkeypatch):
+    """Review of #70: the run's record holds no pod through the wait, so a second start under its id (--run-id) began
+    a wait of its own, and each made a pod."""
+    graph = str(graph_file(tmp_path, [work(tmp_path, "a")]))
+    done = during_the_first_wait(monkeypatch, runpod, lambda: perception(
+        capsys, "remote", "run", "runpod", graph, "--allow-uploads", "--max-cost-usd", "5", "--run-id", waiting_run(tmp_path)))
+    code, out = perception(capsys, "remote", "run", "runpod", graph, "--allow-uploads", "--max-cost-usd", "5")
+    [(again_code, again_out)] = done
+    assert again_code == 1 and "is being started by another command here" in of(again_out, "error")[0]["problems"][0]
+    assert code == 0 and of(out, "run.finished")[-1]["status"] == "succeeded" and len(of(out, "pod")) == 1
+    assert len(runpod.bodies) == len(pod_run.GPUS) + 1 and not runpod.pods
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_run_carried_on_is_not_held_through_the_wait_for_a_gpu(tmp_path, runpod, capsys, monkeypatch, changed):
+    """Review of #70: `remote continue runpod RUN` held RUN's import lock through the wait, so `continue RUN` and
+    `rerun RUN` here hung for as long. It is let go for the wait; a run that changed meanwhile is not carried on from
+    what was read of it before."""
+    import fcntl
+    import os
+    from perception.store import Store
+    nodes = [work(tmp_path, "a"), work(tmp_path, "b", "$nodes.a.out", fail_unless=str(tmp_path / "mended"))]
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, nodes)), "--allow-uploads", "--max-cost-usd", "5")
+    first = of(out, "run.created")[0]["run"]
+    assert code == 1 and of(out, "fetched") and not runpod.pods
+    (tmp_path / "mended").write_text("")
+    made = len(runpod.bodies)
+
+    def meanwhile():
+        fd = os.open(remote_run.record(first).with_suffix(".lock"), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)   # free: another command here would not wait
+        finally:
+            os.close(fd)
+        if changed:
+            Store(tmp_path / "mac").event(first, None, "run.continued", "here, while the other waited")
+        return True
+    done = during_the_first_wait(monkeypatch, runpod, meanwhile)
+    code, out = perception(capsys, "remote", "continue", "runpod", first, "--allow-uploads", "--max-cost-usd", "5")
+    assert done == [True] and len(of(out, "pod_waiting")) == 1
+    if changed:
+        assert code == 1 and f"run {first} changed while" in of(out, "error")[0]["problems"][0]
+        assert of(out, "pod_deleted")[0]["deleted"] and not runpod.pods and not of(out, "remote_started")
+    else:
+        assert code == 0, [o.get("problems") for o in of(out, "error")]
+        assert of(out, "run.finished")[-1]["status"] == "succeeded" and len(runpod.bodies) == made + len(pod_run.GPUS) + 1

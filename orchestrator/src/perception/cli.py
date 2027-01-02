@@ -995,6 +995,8 @@ def cmd_remote(args):
         if args.remote_action == "continue" and not args.dry_run and RUN_ID.match(args.continues or ""):
             held.enter_context(remote_run.importing(args.continues))
         args.start_sent = held.close   # called once the start is sent: the lock is not held while the run is followed
+        # (nor through a wait for a GPU, which may be hours: _pod_for lets it go, and takes it again once the pod is made)
+        args.hold_again = lambda: held.enter_context(remote_run.importing(args.continues))
         return _cmd_remote(args)
 
 
@@ -1031,6 +1033,13 @@ def _cmd_remote(args):
     elif on_pod:
         from .runpod import RunPod
         pod = pod_run.seen(args.run_id, RunPod(load_secrets().get("RUNPOD_API_KEY") or ""))
+        if not pod and action == "cancel" and pod_run.cancel_start(args.run_id):
+            # a command here is still to make its pod (waiting for a GPU): told to stop, with no pod made or left (review of #70)
+            if args.json:
+                emit("canceled", run=args.run_id, host=pod_run.NAME, canceled=True, status="canceled")
+            else:
+                print(f"run {args.run_id}: canceled before its pod was made")
+            return 0
         if not pod:
             return problem(f"this machine made no RunPod pod for run {args.run_id}")
         if pod.get("removed_itself"):
@@ -1295,9 +1304,22 @@ def _pod_plan(args, graph, doc: dict, rp: dict, done=()) -> tuple[dict, dict]:
             "disk_gb": pod_run.DISK_GB}, sent
 
 
+def _as_read(run: str) -> tuple:
+    """What this store holds of a run, to tell whether anything happened to it since (every change leaves an event)."""
+    db = Store(home()).db
+    row = db.execute("SELECT status, finished_at, spent_usd, continued_here, continued_by FROM runs WHERE id=?", (run,)).fetchone()
+    return (tuple(row) if row else None, db.execute("SELECT count(*) FROM events WHERE run_id=?", (run,)).fetchone()[0])
+
+
 def _pod_for(args, run_id: str, plan: dict, secrets: dict):
     """The run's pod, as a host to start the run on: the one its record names if it is still there (a start asked again
     with --run-id), or one made now (pod_run.launch). Whether it was made now."""
+    from . import pod_run, remote_run
+    with pod_run.starting(run_id):   # one command at a time: two would each make a pod
+        return _pod_made(args, run_id, plan, secrets)
+
+
+def _pod_made(args, run_id: str, plan: dict, secrets: dict):
     from . import pod_run, remote_run
     from .runpod import RunPod
     rec = remote_run.record(run_id)
@@ -1308,23 +1330,39 @@ def _pod_for(args, run_id: str, plan: dict, secrets: dict):
     if not secrets.get("RUNPOD_API_KEY") and not load_secrets().get("RUNPOD_API_KEY"):
         raise remote_run.RemoteError("no RunPod API key (perception cloud on runpod checks for it)")
     api = RunPod(load_secrets()["RUNPOD_API_KEY"])
+    # `remote continue`: the run carried on, whose import lock this command holds (cmd_remote). Through a wait it is
+    # let go (`continue` and `rerun` of it here would hang for hours otherwise: review of #70), with what was read of
+    # the run kept to compare once it is held again
+    carried = args.continues if getattr(args, "remote_action", None) == "continue" else None
+    let_go = []
+
     def still_allowed():
         """What the user allowed when the run was planned, read again: a wait for a GPU may be hours, and Settings may
-        have changed meanwhile. RunPod turned off, or its leave to hold the keys this run counted on taken back."""
+        have changed meanwhile. RunPod turned off, or its leave to hold the keys this run counted on taken back; and a
+        `remote cancel` of the run (pod_run.cancel_start)."""
         now = Cloud(home())
+        if pod_run.start_canceled(run_id):
+            raise remote_run.RemoteError(f"run {run_id} was canceled before it started on RunPod")
         if not now.runpod:
             raise remote_run.RemoteError("RunPod was turned off here while the run waited for its pod: the run was not started")
         if keys and not now.runpod_keys:
             raise remote_run.RemoteError("RunPod may no longer hold your keys (changed while the run waited for its pod): the run was not started")
 
     def waiting(waited, limit):   # no GPU free at RunPod: it is asked again (pod_run.launch), and what follows the run is told
-        still_allowed()   # no pod exists here: nothing to delete
+        if carried and not let_go:
+            let_go.append(_as_read(carried))
+            args.start_sent()
         if args.json:
             emit("pod_waiting", run=run_id, waited_s=round(waited), limit_s=limit)
-    _, host, pod = pod_run.launch(run_id, api, plan["deadline_s"], plan["gpus"], log=sys.stderr, waiting=waiting)
+    _, host, pod = pod_run.launch(run_id, api, plan["deadline_s"], plan["gpus"], log=sys.stderr, waiting=waiting, check=still_allowed)
     rec.write_text(json.dumps({**json.loads(rec.read_text()), "pod": {**pod, "run_max_cost_usd": plan["run_max_cost_usd"]}}))
     try:
         still_allowed()
+        if let_go:
+            args.hold_again()
+            if _as_read(carried) != let_go[0]:   # continued or run again here meanwhile: what this run was given of it is stale
+                raise remote_run.RemoteError(f"run {carried} changed while run {run_id} waited for a GPU (it was carried on or "
+                                             "run again here): the run was not started; continue it again")
     except remote_run.RemoteError:   # before anything is sent to the pod: it goes
         _pod_delete(args, run_id, secrets)
         raise
