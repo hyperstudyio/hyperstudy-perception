@@ -27,7 +27,7 @@ from pathlib import Path
 
 from .backends.cloud import RunPodBackend
 from .hosts import Host
-from .pod_session import PodSession, pod_ssh
+from .pod_session import NoneFree, PodSession, pod_ssh, say
 
 NAME = "runpod"
 # until measured on a pod (RUN_ANYWHERE_PLAN.md, phase 10): starting it and making the orchestrator's and nodes'
@@ -37,6 +37,9 @@ SETUP_S = 30 * 60
 PER_VIDEO_S = 12
 LINGER_S = 30 * 60
 MIN_DEADLINE_S = 60 * 60
+# how long a run waits for RunPod to have one of its GPUs free, and how often it asks: no pod exists meanwhile, so
+# nothing is spent, and the run's deadline counts from the pod that is made
+GPU_WAIT_S, GPU_ASK_S = 6 * 3600, 60
 UNKNOWN_LENGTH_S = 60 * 60   # a run whose length is not known (an input that is not a video): its steps' time and units
 # a whole run's pod: the RunPod backend's GPUs up to $0.70/h with 24 GB or more (the A5000, the 3090, the PRO 4000
 # Blackwell, the A40 and the A6000). Every GPU step of the graph runs on the one card, on video of any size: a 24 GB
@@ -137,12 +140,31 @@ def host(pod: dict, keys: bool) -> PodHost:
                    keys=keys, pod_keys=pod["keys"])
 
 
-def launch(run: str, api, deadline: float, gpus: list[str] | None = None, log=None) -> tuple[PodSession, PodHost, dict]:
+def launch(run: str, api, deadline: float, gpus: list[str] | None = None, log=None, waiting=None) -> tuple[PodSession, PodHost, dict]:
     """Make the run's pod and check it (PodSession.launch), and remember it in the run's record before anything is sent
-    to it. Returns the session (to delete the pod if what follows fails), the pod as a host, and what the record holds."""
-    from .remote_run import record
-    session = PodSession(api, spec(deadline, gpus), keys_folder(run), log=log or sys.stderr)
-    made_at = time.time()
+    to it. Returns the session (to delete the pod if what follows fails), the pod as a host, and what the record holds.
+    While RunPod has none of the GPUs free, it is asked again every GPU_ASK_S for up to GPU_WAIT_S: `waiting` is told
+    each time (the seconds waited so far, and the most it waits)."""
+    asked = time.monotonic()
+    while True:
+        session = PodSession(api, spec(deadline, gpus), keys_folder(run), log=log or sys.stderr)   # its deadline counts from now
+        made_at = time.time()
+        try:
+            return _launch(run, session, deadline, gpus, made_at)
+        except NoneFree as e:
+            waited = time.monotonic() - asked
+            if getattr(e, "pod_left", None) or waited + GPU_ASK_S > GPU_WAIT_S:
+                if waited >= GPU_ASK_S:
+                    e.args = (f"{e}, and had none in the {waited / 60:.0f} min it was asked",)
+                raise
+            say(f"no GPU free at RunPod: asking again in {GPU_ASK_S:.0f} s (for up to {(GPU_WAIT_S - waited) / 60:.0f} min more); "
+                "no pod exists, so nothing is spent", log or sys.stderr)
+            if waiting:
+                waiting(waited, GPU_WAIT_S)
+            time.sleep(GPU_ASK_S)
+
+
+def _launch(run: str, session: PodSession, deadline: float, gpus: list[str] | None, made_at: float) -> tuple[PodSession, PodHost, dict]:
     try:
         caps, root = session.launch(f"perception-{run.rsplit('-', 1)[-1]}-run")
         caps = dataclasses.replace(caps, tools={**caps.tools, "uv": set_up(session)})

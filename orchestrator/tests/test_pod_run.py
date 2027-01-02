@@ -736,3 +736,43 @@ def test_a_command_following_a_run_whose_pod_went_unimported_does_not_say_it_end
     assert code == 1 and record_of(run)["pod"]["deleted"] and not record_of(run)["pod"].get("fetched")
     with pytest.raises(remote_run.RemoteError, match="before the run was imported"):
         cli._pod_fetch(argparse.Namespace(json=True), None, run, {})
+
+
+def test_a_run_waits_for_a_gpu_runpod_does_not_have_free_and_starts_when_one_is(tmp_path, runpod, capsys, monkeypatch):
+    """No GPU free at RunPod is waited for, not failed on: asked again until one is, with nothing made or deleted
+    meanwhile, and what follows the run is told it is waiting."""
+    monkeypatch.setattr(pod_run, "GPU_ASK_S", 0.3)
+    runpod.flags.add("no-capacity")
+    real_sleep = time.sleep
+
+    def sleep(s):   # a GPU comes free during the second wait
+        if s == 0.3 and len(runpod.bodies) >= 2 * len(pod_run.GPUS):
+            runpod.flags.discard("no-capacity")
+        real_sleep(s)
+    monkeypatch.setattr(pod_run.time, "sleep", sleep)
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, [work(tmp_path, "a")])),
+                           "--allow-uploads", "--max-cost-usd", "5")
+    assert code == 0, [(o.get("node"), o.get("kind"), o.get("message")) for o in out if o["type"] in ("event", "error")]
+    run = of(out, "run.created")[0]["run"]
+    waits = of(out, "pod_waiting")
+    assert [w["run"] for w in waits] == [run, run] and waits[0]["waited_s"] <= waits[1]["waited_s"] and waits[0]["limit_s"] == pod_run.GPU_WAIT_S
+    # every GPU asked for twice in vain, then the first made; the waiting came before the pod
+    assert [b["gpu"]["id"] for b in runpod.bodies] == 2 * list(pod_run.GPUS) + [next(iter(pod_run.GPUS))]
+    types = [o["type"] for o in out]
+    assert types.index("pod") > max(i for i, t in enumerate(types) if t == "pod_waiting")
+    # the pod's deadline counts from when it was made, not from when the run first asked
+    [made] = of(out, "pod")
+    assert runpod.bodies[-1]["name"].endswith(f"-d{made['deadline_at']}")
+    assert of(out, "run.finished")[-1]["status"] == "succeeded" and of(out, "pod_deleted")[0]["deleted"]
+
+
+def test_a_run_that_waited_its_longest_for_a_gpu_fails_saying_so_with_nothing_made(tmp_path, runpod, capsys, monkeypatch):
+    monkeypatch.setattr(pod_run, "GPU_ASK_S", 0.2)
+    monkeypatch.setattr(pod_run, "GPU_WAIT_S", 0.5)
+    runpod.flags.add("no-capacity")
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, [work(tmp_path, "a")])),
+                           "--allow-uploads", "--max-cost-usd", "5")
+    assert code == 1 and len(of(out, "pod_waiting")) >= 1 and not of(out, "pod")
+    problem = of(out, "error")[0]["problems"][0]
+    assert "no pod for the run: RunPod has none of" in problem and "had none in the" in problem
+    assert not runpod.pods and not any(e.startswith("api DELETE") for e in events(tmp_path / "host"))

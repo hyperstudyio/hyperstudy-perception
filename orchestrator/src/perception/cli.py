@@ -1308,7 +1308,9 @@ def _pod_for(args, run_id: str, plan: dict, secrets: dict):
     if not secrets.get("RUNPOD_API_KEY") and not load_secrets().get("RUNPOD_API_KEY"):
         raise remote_run.RemoteError("no RunPod API key (perception cloud on runpod checks for it)")
     api = RunPod(load_secrets()["RUNPOD_API_KEY"])
-    _, host, pod = pod_run.launch(run_id, api, plan["deadline_s"], plan["gpus"], log=sys.stderr)
+    # no GPU free at RunPod: it is asked again (pod_run.launch), and what follows the run is told it is waiting
+    waiting = (lambda waited, limit: emit("pod_waiting", run=run_id, waited_s=round(waited), limit_s=limit)) if args.json else None
+    _, host, pod = pod_run.launch(run_id, api, plan["deadline_s"], plan["gpus"], log=sys.stderr, waiting=waiting)
     rec.write_text(json.dumps({**json.loads(rec.read_text()), "pod": {**pod, "run_max_cost_usd": plan["run_max_cost_usd"]}}))
     host.keys = keys
     if args.json:
