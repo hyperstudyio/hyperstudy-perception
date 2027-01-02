@@ -206,6 +206,9 @@ def test_names_a_reply_leaves_out_are_asked_for_again_and_what_it_answered_stand
             sent.append(names)
             entry = lambda n, family="things": {"name": f" {n.title()} ", "family": family, "kind": "individual", "worn": False}
             skip = skips.pop(0) if skips else []
+            if skip == "not json":
+                return types.SimpleNamespace(usage=types.SimpleNamespace(input_tokens=1, output_tokens=1), stop_reason="end_turn",
+                                             content=[types.SimpleNamespace(type="text", text="{")])
             # also an entry nobody asked for, and a second one for a name: neither is used
             reply = [entry(n) for n in names if n not in skip] + [entry("unasked")] + [entry(n, "second") for n in names[:1] if n not in skip]
             return types.SimpleNamespace(usage=types.SimpleNamespace(input_tokens=1, output_tokens=1), stop_reason="end_turn",
@@ -228,3 +231,8 @@ def test_names_a_reply_leaves_out_are_asked_for_again_and_what_it_answered_stand
     assert sent == [["paper bag"]]
     assert [e["name"].strip().lower() for e in answer] == names and [e["family"] for e in answer] == ["things"] * 3
     assert len(list((tmp_path / "kept").glob("*.json"))) == 2
+    # a reply that is not JSON is not a reply that left names out: the step fails on it, once, saying so (review of #69)
+    sent.clear()
+    with pytest.raises(json.JSONDecodeError):
+        haiku(["not json"]).name_classes(["kettle", "lamp"])
+    assert len(sent) == 1

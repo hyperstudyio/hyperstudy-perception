@@ -46,6 +46,10 @@ def check_classes(names: list[str], answer: list[dict]) -> dict[str, dict]:
     return classes
 
 
+class NoneAnswered(ValueError):
+    """A name classification's reply that answers none of the names it was asked."""
+
+
 def answered(names: list[str], answer: list[dict], none_is_an_error: bool = False) -> dict[str, dict]:
     """The entries of a name classification's answer that are for these names, by name, the first for each (compared as
     check_classes compares them). ValueError, if asked for, when it answers none of them."""
@@ -55,7 +59,7 @@ def answered(names: list[str], answer: list[dict], none_is_an_error: bool = Fals
         if name in names and name not in out:
             out[name] = e
     if none_is_an_error and not out:
-        raise ValueError(f"the name classification answered none of {sorted(names)}")
+        raise NoneAnswered(f"the name classification answered none of {sorted(names)}")
     return out
 
 
@@ -302,7 +306,7 @@ class Haiku:
                     reply = self.ask([{"type": "text", "text": names_prompt(left, families)}], NAMES_SCHEMA,
                                      max_tokens=name_classes_max_tokens(len(left)),
                                      accept=lambda reply, left=left: answered(left, reply["names"], none_is_an_error=True))
-                except ValueError:
+                except NoneAnswered:   # (only that: a reply that is not JSON fails the step, saying so)
                     continue   # none of them answered: the same names again, in a new call
                 new = answered(left, reply["names"])
                 got.update(new)
