@@ -221,10 +221,20 @@ def test_names_a_reply_leaves_out_are_asked_for_again_and_what_it_answered_stand
         return h
 
     names = ["mug", "paper bag", "ramp"]
-    # it never answers "paper bag": the step fails, having kept only the reply that answered something
-    with pytest.raises(ValueError, match=r"missing \['paper bag'\] after 2 calls"):
+    # it never answers "paper bag": the step fails saying what the second reply answered instead, having kept only
+    # the reply that answered something
+    with pytest.raises(ValueError, match=r"answered none of \['paper bag'\]: it answered \['unasked'\]"):
         haiku([["paper bag"]] * NAMES_ASKS).name_classes(names)
     assert sent == [names, ["paper bag"]] and len(list((tmp_path / "kept").glob("*.json"))) == 1
+    # a second reply that answers some of what was left, but not all: the batch's calls are spent
+    sent.clear()
+    with pytest.raises(ValueError, match=r"missing \['lamp'\] after 2 calls"):
+        haiku([["kettle", "lamp"], ["lamp"]]).name_classes(["jug", "kettle", "lamp"])
+    assert sent == [["jug", "kettle", "lamp"], ["kettle", "lamp"]]
+    for f in (tmp_path / "kept").glob("*.json"):
+        if "jug" in f.read_text().lower() or "kettle" in f.read_text().lower():   # this case's own: not the next's
+            f.unlink()
+    sent.clear()
     # the next attempt: the first reply is the one kept (no call), and the name left out is asked for in a new call
     sent.clear()
     answer = haiku([]).name_classes(names)
