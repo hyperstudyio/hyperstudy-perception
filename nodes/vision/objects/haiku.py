@@ -46,6 +46,19 @@ def check_classes(names: list[str], answer: list[dict]) -> dict[str, dict]:
     return classes
 
 
+def answered(names: list[str], answer: list[dict], none_is_an_error: bool = False) -> dict[str, dict]:
+    """The entries of a name classification's answer that are for these names, by name, the first for each (compared as
+    check_classes compares them). ValueError, if asked for, when it answers none of them."""
+    out = {}
+    for e in answer:
+        name = e["name"].strip().lower()
+        if name in names and name not in out:
+            out[name] = e
+    if none_is_an_error and not out:
+        raise ValueError(f"the name classification answered none of {sorted(names)}")
+    return out
+
+
 def check_views(answer: list[dict], n: int) -> dict[int, str]:
     """A crop check's verdict per view (1..n); ValueError unless it answers every view once."""
     verdicts = {a["view"]: a["verdict"] for a in answer}
@@ -161,7 +174,9 @@ def spent(tokens_in: int, tokens_out: int) -> float:
 
 
 NAMES_A_CALL = 400   # names classed in one call: a reply's length is bounded, whatever the video's length
-NAMES_ASKS = 3       # calls for one batch of names: the first, and two for the names a reply left out
+NAMES_ASKS = 2       # calls for one batch of names: the first, and one for the names its reply left out. Each has
+                     # name_classes_max_tokens of the names it asks as its ceiling, so a batch costs NAMES_ASKS times
+                     # its first call's ceiling at most, which the steps' estimates reserve (test_object_budget)
 NAME_TOKENS = 100    # a name's share of its call's ceiling: its entry (~25 tokens) and the thinking spent on it
 
 
@@ -171,7 +186,8 @@ def name_classes_max_tokens(n_names: int) -> int:
     names after every shot was captioned. Measured (2027-01-01, made-up names, effort medium, one call each): an
     entry is 30 tokens, and a call took 1928 tokens for 27 names, 5854 for 100 and 19127 for 400 (48 to 71 a name; the
     old ceiling was 18000 for 400); 400 more given the first call's 45 families took 18838 and made no new family. The ceiling is also the most the call can cost, which the captions step's
-    estimate reserves (vlm.shot-captions-objects' cost: NAME_TOKENS a name, 8 names a shot at most)."""
+    estimate reserves NAMES_ASKS times over (vlm.shot-captions-objects' cost: NAME_TOKENS a name, 8 names a shot at
+    most; a name a reply leaves out is asked for again)."""
     return 4000 + NAME_TOKENS * n_names
 
 
@@ -273,19 +289,22 @@ class Haiku:
     def name_classes(self, names: list[str]) -> list[dict]:
         """Each name's entry, in the names' order. A reply may leave names out (one of a 45-minute video's, "paper
         bag", 2027-01-02: the whole step failed on it, after every shot was captioned): what it did answer stands, and
-        the names it left out are asked for again, NAMES_ASKS times at most, each call told the families so far. An
-        entry for a name that was not asked for, or a second one for the same name, is not used."""
+        the names it left out are asked for again, NAMES_ASKS calls a batch at most, each told the families so far. An
+        entry for a name that was not asked for, or a second one for the same name, is not used.
+        A reply that answers none of the names it was asked is not accepted, so it is not kept (Haiku.ask): kept, it
+        would be given again to every later attempt, which would end where this one did without a call (review of
+        #69). One that answers some is kept: what it answered is an answer, and what is left is a smaller question."""
         answer, families = [], []
         for batch in name_batches(names):
             got, left = {}, batch
             for _ in range(NAMES_ASKS):
-                reply = self.ask([{"type": "text", "text": names_prompt(left, families)}], NAMES_SCHEMA,
-                                 max_tokens=name_classes_max_tokens(len(left)))["names"]
-                new = {}
-                for e in reply:   # compared as check_classes compares them: whatever their case and the space around
-                    name = e["name"].strip().lower()
-                    if name in left and name not in new:
-                        new[name] = e
+                try:
+                    reply = self.ask([{"type": "text", "text": names_prompt(left, families)}], NAMES_SCHEMA,
+                                     max_tokens=name_classes_max_tokens(len(left)),
+                                     accept=lambda reply, left=left: answered(left, reply["names"], none_is_an_error=True))
+                except ValueError:
+                    continue   # none of them answered: the same names again, in a new call
+                new = answered(left, reply["names"])
                 got.update(new)
                 families += [f for f in dict.fromkeys(e["family"].strip().lower() for e in new.values()) if f not in families]
                 left = [n for n in left if n not in got]

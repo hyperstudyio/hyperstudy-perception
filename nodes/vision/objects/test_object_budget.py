@@ -114,7 +114,9 @@ def test_the_steps_estimates_reserve_what_the_name_calls_can_cost():
     manifest = (Path(__file__).resolve().parents[2] / "vlm" / "shot-captions-objects" / "manifest.yaml").read_text()
     # a shot's names at most and its share of each call's first 4000 tokens, unrounded (review of #65: spent rounds
     # to 4 places, which the share alone is under)
-    a_shot = (MAX_OBJECTS * NAME_TOKENS + 4000 * MAX_OBJECTS / NAMES_A_CALL) * PRICE_PER_MTOK[1] / 1e6
+    # NAMES_ASKS times: names a reply leaves out are asked for again, each call under the ceiling of the names it asks
+    # (review of #69)
+    a_shot = NAMES_ASKS * (MAX_OBJECTS * NAME_TOKENS + 4000 * MAX_OBJECTS / NAMES_A_CALL) * PRICE_PER_MTOK[1] / 1e6
     captions = float(re.search(r"^cost: \{usd: \{claude-haiku-5-5: ([0-9.]+),", manifest, re.M).group(1))
     assert 0.003 + a_shot <= captions
     assert name_classes_max_tokens(NAMES_A_CALL) >= 2 * 19127   # twice what a call of 400 names was measured to take
@@ -184,30 +186,45 @@ def test_only_the_frames_asked_for_are_kept(clip):
     assert int(np.argmin([abs(float(frames[1].mean()) - level(i)) for i in range(20)])) == 7
 
 
-def test_names_a_reply_leaves_out_are_asked_for_again_and_what_it_answered_stands():
+def test_names_a_reply_leaves_out_are_asked_for_again_and_what_it_answered_stands(tmp_path, monkeypatch):
     """A 45-minute video's names came back without one of them ("paper bag"), which failed the whole captions step
-    after every shot was captioned and paid for. Made-up names."""
-    asked = []
+    after every shot was captioned and paid for. Made-up names; the real ask and keeper, a stand-in client."""
+    import sys
+    import types
+    from perception_node import Node
+    sdk = types.ModuleType("anthropic")   # the SDK's errors, as ask names them: the step tests run without it
+    for name in ("RateLimitError", "InternalServerError", "APIConnectionError", "AuthenticationError"):
+        setattr(sdk, name, type(name, (Exception,), {}))
+    monkeypatch.setitem(sys.modules, "anthropic", sdk)
+    node = Node.__new__(Node)
+    node.request, node._replies_from = {"keep_dir": str(tmp_path / "kept")}, set()
+    sent = []
 
-    class Stub(Haiku):
-        def __init__(self, skips):
-            self.skips = skips
-
-        def ask(self, content, schema, max_tokens=0, accept=None):
-            text = content[0]["text"]
-            names = text.split("\n\nNames:\n")[1].split("\n")
-            asked.append((text, names))
+    def client(skips):
+        def create(**request):
+            names = request["messages"][0]["content"][0]["text"].split("\n\nNames:\n")[1].split("\n")
+            sent.append(names)
             entry = lambda n, family="things": {"name": f" {n.title()} ", "family": family, "kind": "individual", "worn": False}
-            skip = self.skips.pop(0) if self.skips else []
+            skip = skips.pop(0) if skips else []
             # also an entry nobody asked for, and a second one for a name: neither is used
-            return {"names": [entry(n) for n in names if n not in skip] + [entry("unasked")] + [entry(n, "second") for n in names[:1] if n not in skip]}
+            reply = [entry(n) for n in names if n not in skip] + [entry("unasked")] + [entry(n, "second") for n in names[:1] if n not in skip]
+            return types.SimpleNamespace(usage=types.SimpleNamespace(input_tokens=1, output_tokens=1), stop_reason="end_turn",
+                                         content=[types.SimpleNamespace(type="text", text=json.dumps({"names": reply}))])
+        return types.SimpleNamespace(messages=types.SimpleNamespace(create=create))
+
+    def haiku(skips):
+        h = Haiku.__new__(Haiku)
+        h.keeper, h.spend, h.client = node, lambda i, o: None, client(skips)
+        return h
 
     names = ["mug", "paper bag", "ramp"]
-    answer = Stub([["paper bag"]]).name_classes(names)
+    # it never answers "paper bag": the step fails, having kept only the reply that answered something
+    with pytest.raises(ValueError, match=r"missing \['paper bag'\] after 2 calls"):
+        haiku([["paper bag"]] * NAMES_ASKS).name_classes(names)
+    assert sent == [names, ["paper bag"]] and len(list((tmp_path / "kept").glob("*.json"))) == 1
+    # the next attempt: the first reply is the one kept (no call), and the name left out is asked for in a new call
+    sent.clear()
+    answer = haiku([]).name_classes(names)
+    assert sent == [["paper bag"]]
     assert [e["name"].strip().lower() for e in answer] == names and [e["family"] for e in answer] == ["things"] * 3
-    assert [a[1] for a in asked] == [names, ["paper bag"]]
-    assert asked[1][0].split("\n\nNames:\n")[0].endswith("\nthings")   # told the families the first reply used
-    asked.clear()
-    with pytest.raises(ValueError, match=r"missing \['paper bag'\] after 3 calls"):
-        Stub([["paper bag"]] * NAMES_ASKS).name_classes(names)
-    assert len(asked) == NAMES_ASKS
+    assert len(list((tmp_path / "kept").glob("*.json"))) == 2
