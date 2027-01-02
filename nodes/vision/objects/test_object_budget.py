@@ -236,7 +236,6 @@ def test_names_a_reply_leaves_out_are_asked_for_again_and_what_it_answered_stand
     assert len(list((tmp_path / "kept").glob("*.json"))) == before + 1   # the first reply only
     sent.clear()
     assert len(haiku([]).name_classes(["jug", "kettle", "lamp"])) == 3 and sent == [["kettle", "lamp"]]
-    sent.clear()
     # the next attempt: the first reply is the one kept (no call), and the name left out is asked for in a new call
     sent.clear()
     answer = haiku([]).name_classes(names)
