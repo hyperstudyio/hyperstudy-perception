@@ -1033,8 +1033,9 @@ def _cmd_remote(args):
     elif on_pod:
         from .runpod import RunPod
         pod = pod_run.seen(args.run_id, RunPod(load_secrets().get("RUNPOD_API_KEY") or ""))
-        if not pod and action == "cancel" and pod_run.cancel_start(args.run_id):
-            # a command here is still to make its pod (waiting for a GPU): told to stop, with no pod made or left (review of #70)
+        if action == "cancel" and (not pod or pod.get("deleted")) and pod_run.cancel_start(args.run_id):
+            # a command here is still to make its pod (waiting for a GPU; the record may hold an earlier start's pod,
+            # deleted): told to stop, with no pod made or left (review of #70)
             if args.json:
                 emit("canceled", run=args.run_id, host=pod_run.NAME, canceled=True, status="canceled")
             else:
@@ -1357,12 +1358,12 @@ def _pod_made(args, run_id: str, plan: dict, secrets: dict):
     _, host, pod = pod_run.launch(run_id, api, plan["deadline_s"], plan["gpus"], log=sys.stderr, waiting=waiting, check=still_allowed)
     rec.write_text(json.dumps({**json.loads(rec.read_text()), "pod": {**pod, "run_max_cost_usd": plan["run_max_cost_usd"]}}))
     try:
-        still_allowed()
         if let_go:
-            args.hold_again()
+            args.hold_again()   # (it may wait a moment for a command that holds it)
             if _as_read(carried) != let_go[0]:   # continued or run again here meanwhile: what this run was given of it is stale
                 raise remote_run.RemoteError(f"run {carried} changed while run {run_id} waited for a GPU (it was carried on or "
                                              "run again here): the run was not started; continue it again")
+        still_allowed()   # last, after anything waited for: what is allowed now
     except remote_run.RemoteError:   # before anything is sent to the pod: it goes
         _pod_delete(args, run_id, secrets)
         raise
