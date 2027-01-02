@@ -776,3 +776,28 @@ def test_a_run_that_waited_its_longest_for_a_gpu_fails_saying_so_with_nothing_ma
     problem = of(out, "error")[0]["problems"][0]
     assert "no pod for the run: RunPod has none of" in problem and "had none in the" in problem
     assert not runpod.pods and not any(e.startswith("api DELETE") for e in events(tmp_path / "host"))
+
+
+@pytest.mark.parametrize("change", ["keys", "off"])
+def test_a_wait_for_a_gpu_ends_when_what_the_run_was_allowed_is_taken_back(tmp_path, runpod, capsys, monkeypatch, change):
+    """The wait may be hours: RunPod turned off meanwhile, or its leave to hold the user's keys taken back, is read
+    again at each asking, and the run is not started on what was allowed when it was planned."""
+    monkeypatch.setattr(pod_run, "GPU_ASK_S", 0.2)
+    cloud = Cloud(tmp_path / "mac")
+    cloud.set_keys(True)
+    runpod.flags.add("no-capacity")
+    real_sleep = time.sleep
+
+    def sleep(s):   # changed in Settings during the first wait; a GPU is free after it
+        if s == 0.2:
+            cloud.set_keys(False) if change == "keys" else cloud.set(False, "runpod")
+            runpod.flags.discard("no-capacity")
+        real_sleep(s)
+    monkeypatch.setattr(pod_run.time, "sleep", sleep)
+    code, out = perception(capsys, "remote", "run", "runpod", str(graph_file(tmp_path, [work(tmp_path, "a")])),
+                           "--allow-uploads", "--max-cost-usd", "5")
+    assert code == 1 and not of(out, "remote_started")
+    assert ("may no longer hold your keys" if change == "keys" else "RunPod was turned off") in of(out, "error")[0]["problems"][0]
+    # the pod made once a GPU was free got nothing and was deleted
+    assert len(of(out, "pod_waiting")) == 1 and of(out, "pod_deleted")[0]["deleted"] and not runpod.pods
+    assert not any("rsync" in e or "remote_coordinator" in e for e in events(tmp_path / "host"))

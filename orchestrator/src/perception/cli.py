@@ -1308,10 +1308,26 @@ def _pod_for(args, run_id: str, plan: dict, secrets: dict):
     if not secrets.get("RUNPOD_API_KEY") and not load_secrets().get("RUNPOD_API_KEY"):
         raise remote_run.RemoteError("no RunPod API key (perception cloud on runpod checks for it)")
     api = RunPod(load_secrets()["RUNPOD_API_KEY"])
-    # no GPU free at RunPod: it is asked again (pod_run.launch), and what follows the run is told it is waiting
-    waiting = (lambda waited, limit: emit("pod_waiting", run=run_id, waited_s=round(waited), limit_s=limit)) if args.json else None
+    def still_allowed():
+        """What the user allowed when the run was planned, read again: a wait for a GPU may be hours, and Settings may
+        have changed meanwhile. RunPod turned off, or its leave to hold the keys this run counted on taken back."""
+        now = Cloud(home())
+        if not now.runpod:
+            raise remote_run.RemoteError("RunPod was turned off here while the run waited for its pod: the run was not started")
+        if keys and not now.runpod_keys:
+            raise remote_run.RemoteError("RunPod may no longer hold your keys (changed while the run waited for its pod): the run was not started")
+
+    def waiting(waited, limit):   # no GPU free at RunPod: it is asked again (pod_run.launch), and what follows the run is told
+        still_allowed()   # no pod exists here: nothing to delete
+        if args.json:
+            emit("pod_waiting", run=run_id, waited_s=round(waited), limit_s=limit)
     _, host, pod = pod_run.launch(run_id, api, plan["deadline_s"], plan["gpus"], log=sys.stderr, waiting=waiting)
     rec.write_text(json.dumps({**json.loads(rec.read_text()), "pod": {**pod, "run_max_cost_usd": plan["run_max_cost_usd"]}}))
+    try:
+        still_allowed()
+    except remote_run.RemoteError:   # before anything is sent to the pod: it goes
+        _pod_delete(args, run_id, secrets)
+        raise
     host.keys = keys
     if args.json:
         emit("pod", run=run_id, pod=pod["id"], name=pod["name"], deadline_at=pod["deadline_at"], hourly_usd=pod["hourly_usd"],
