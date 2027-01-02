@@ -115,7 +115,7 @@ def test_the_steps_estimates_reserve_what_the_name_calls_can_cost():
     # a shot's names at most and its share of each call's first 4000 tokens, unrounded (review of #65: spent rounds
     # to 4 places, which the share alone is under)
     # NAMES_ASKS times: names a reply leaves out are asked for again, each call under the ceiling of the names it asks
-    # (review of #69)
+    # (review of #69). A full batch's: a short clip's calls each have 4000 tokens no shot's share covers
     a_shot = NAMES_ASKS * (MAX_OBJECTS * NAME_TOKENS + 4000 * MAX_OBJECTS / NAMES_A_CALL) * PRICE_PER_MTOK[1] / 1e6
     captions = float(re.search(r"^cost: \{usd: \{claude-haiku-5-5: ([0-9.]+),", manifest, re.M).group(1))
     assert 0.003 + a_shot <= captions
@@ -226,21 +226,23 @@ def test_names_a_reply_leaves_out_are_asked_for_again_and_what_it_answered_stand
     with pytest.raises(ValueError, match=r"answered none of \['paper bag'\]: it answered \['unasked'\]"):
         haiku([["paper bag"]] * NAMES_ASKS).name_classes(names)
     assert sent == [names, ["paper bag"]] and len(list((tmp_path / "kept").glob("*.json"))) == 1
-    # a second reply that answers some of what was left, but not all: the batch's calls are spent
+    # a second reply that answers some of what was left, but not all: the batch's calls are spent, and that reply is
+    # not kept either, so the next attempt asks its question again
     sent.clear()
+    before = len(list((tmp_path / "kept").glob("*.json")))
     with pytest.raises(ValueError, match=r"missing \['lamp'\] after 2 calls"):
         haiku([["kettle", "lamp"], ["lamp"]]).name_classes(["jug", "kettle", "lamp"])
     assert sent == [["jug", "kettle", "lamp"], ["kettle", "lamp"]]
-    for f in (tmp_path / "kept").glob("*.json"):
-        if "jug" in f.read_text().lower() or "kettle" in f.read_text().lower():   # this case's own: not the next's
-            f.unlink()
+    assert len(list((tmp_path / "kept").glob("*.json"))) == before + 1   # the first reply only
+    sent.clear()
+    assert len(haiku([]).name_classes(["jug", "kettle", "lamp"])) == 3 and sent == [["kettle", "lamp"]]
     sent.clear()
     # the next attempt: the first reply is the one kept (no call), and the name left out is asked for in a new call
     sent.clear()
     answer = haiku([]).name_classes(names)
     assert sent == [["paper bag"]]
     assert [e["name"].strip().lower() for e in answer] == names and [e["family"] for e in answer] == ["things"] * 3
-    assert len(list((tmp_path / "kept").glob("*.json"))) == 2
+    assert len(list((tmp_path / "kept").glob("*.json"))) == 4   # two replies a batch of names, this one's and jug's
     # a reply that is not JSON is not a reply that left names out: the step fails on it, once, saying so (review of #69)
     sent.clear()
     with pytest.raises(json.JSONDecodeError):

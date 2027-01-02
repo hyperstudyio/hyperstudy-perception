@@ -181,8 +181,9 @@ def spent(tokens_in: int, tokens_out: int) -> float:
 NAMES_A_CALL = 400   # names classed in one call: a reply's length is bounded, whatever the video's length
 NAMES_ASKS = 2       # calls for one batch of names: the first, and one for the names its reply left out. Each has
                      # name_classes_max_tokens of the names it asks as its ceiling, so a batch costs NAMES_ASKS times
-                     # its first call's ceiling at most, which vlm.shot-captions-objects' estimate reserves
-                     # (test_object_budget; vision.objects-names' is a flat rate a minute, not a ceiling)
+                     # its first call's ceiling at most. vlm.shot-captions-objects' estimate reserves that for a
+                     # full batch (test_object_budget); a short clip's calls each have 4000 tokens that no shot's
+                     # share covers, as before, and vision.objects-names' estimate is a flat rate a minute
 NAME_TOKENS = 100    # a name's share of its call's ceiling: its entry (~25 tokens) and the thinking spent on it
 
 
@@ -297,28 +298,28 @@ class Haiku:
         bag", 2027-01-02: the whole step failed on it, after every shot was captioned): what it did answer stands, and
         the names it left out are asked for again, NAMES_ASKS calls a batch at most, each told the families so far. An
         entry for a name that was not asked for, or a second one for the same name, is not used.
-        A reply that answers none of the names it was asked fails the step (NoneAnswered) and is not kept (Haiku.ask):
-        kept, it would be given again to every later attempt, which would end where this one did without a call
-        (review of #69). One that answers some is kept: what it answered is an answer, and what is left is a smaller
-        question."""
+        A reply that answers none of the names it was asked, or the batch's last that still leaves names out, fails
+        the step and is not kept (Haiku.ask)."""
         answer, families = [], []
         for batch in name_batches(names):
             got, left = {}, batch
-            for _ in range(NAMES_ASKS):
-                # (a reply that answers none of them fails the step, naming what it answered instead: the same
-                # request again is not known to do better)
+            for ask in range(1, NAMES_ASKS + 1):
+                # a reply is kept only if it is an answer: to some of the names (what is left is then a smaller
+                # question), and the batch's last call to all of them. One kept that left names out would be given
+                # again to every later attempt, which would fail here without a call (review of #69)
+                def accept(reply, left=left, last=ask == NAMES_ASKS):
+                    new = answered(left, reply["names"], none_is_an_error=True)
+                    if last and len(new) < len(left):
+                        raise ValueError(f"name classification does not match the vocabulary: missing "
+                                         f"{sorted(set(left) - set(new))} after {NAMES_ASKS} calls")
                 reply = self.ask([{"type": "text", "text": names_prompt(left, families)}], NAMES_SCHEMA,
-                                 max_tokens=name_classes_max_tokens(len(left)),
-                                 accept=lambda reply, left=left: answered(left, reply["names"], none_is_an_error=True))
+                                 max_tokens=name_classes_max_tokens(len(left)), accept=accept)
                 new = answered(left, reply["names"])
                 got.update(new)
                 families += [f for f in dict.fromkeys(e["family"].strip().lower() for e in new.values()) if f not in families]
                 left = [n for n in left if n not in got]
                 if not left:
                     break
-            else:
-                raise ValueError(f"name classification does not match the vocabulary: missing {sorted(left)} "
-                                 f"after {NAMES_ASKS} calls")
             answer += [got[n] for n in batch]
         return answer
 
